@@ -1372,6 +1372,7 @@ interface ViewerCanvasProps {
 }
 
 export function ViewerCanvas({ cargado, viewerRef, onReady, onRebuild, onTap, onHeading, className, style }: ViewerCanvasProps) {
+  const tx = useTx()
   const containerRef = useRef<HTMLDivElement>(null)
 
   // De layout y no pasivo: su limpieza corre con el lienzo aún en la página. La de un
@@ -1404,6 +1405,12 @@ export function ViewerCanvas({ cargado, viewerRef, onReady, onRebuild, onTap, on
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cargado])
+
+  // Texto de la regla de medir en el idioma del visor. Va aparte del efecto que
+  // crea el visor (corre justo después) para no recrearlo al cambiar de idioma.
+  useEffect(() => {
+    if (viewerRef.current) viewerRef.current.etiquetaMedida = tx.medida
+  }, [tx, cargado, viewerRef])
 
   useEffect(() => {
     const c = containerRef.current

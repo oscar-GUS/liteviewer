@@ -485,6 +485,8 @@ export class SchematicViewer {
 
   /** Hacia dónde queda el norte en pantalla (radianes, en el sentido de las agujas desde arriba), para la brújula. */
   onHeading?: (rad: number) => void
+  /** Etiqueta de la recta de la regla de medir. Viewer3D la cambia por idioma (viewer3dTextos). */
+  etiquetaMedida: (n: number) => string = (n) => `${n.toLocaleString('es-ES', { maximumFractionDigits: 1 })} bloques`
   private lastHeading = NaN
   private _hq = new THREE.Vector3()
   private _hu = new THREE.Vector3()
@@ -2551,7 +2553,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     // La recta: si solo cambia un eje, coincide con su cota y no hace falta.
     if (ejes.length > 1) {
       const n = Math.hypot(d.x, d.y, d.z)
-      add('d', `${n.toLocaleString('es-ES', { maximumFractionDigits: 1 })} bloques`, col.d, true)
+      add('d', this.etiquetaMedida(n), col.d, true)
     }
   }
 

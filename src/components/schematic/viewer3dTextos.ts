@@ -6,7 +6,8 @@
 // también se copia al Lite Viewer.
 //
 // MineLite pasa el idioma a Viewer3D con la prop `idioma` (LitematicViewer, con
-// useLocale). El Lite Viewer no la pasa y sale en español, como siempre.
+// useLocale). El Lite Viewer la saca de ?lang=en (VisorLocal.tsx, en su repo), que
+// pone /en/herramientas/visor-schematic; sin el parámetro sale en español.
 //
 // Los nombres de bloque y la lista de materiales (copiar y CSV) también van por
 // idioma: en español son las funciones de lib/litematic tal cual, así que el
@@ -45,6 +46,8 @@ const es = {
   alcance: { todo: 'Todo', capa: 'Esta capa', corte: 'Corte actual' },
   dondeCapa: (n: number, total: number) => `capa ${n} de ${total}`,
   dondeCorte: 'corte actual',
+  // Recta de la regla de medir (SchematicViewer.etiquetaMedida).
+  medida: (n: number) => `${n.toLocaleString('es-ES', { maximumFractionDigits: 1 })} bloques`,
   materialesDe: (nombre: string, donde: string) => `Materiales de ${nombre || 'la build'}${donde ? ` (${donde})` : ''}`,
   // Nombre del CSV: <build>-<sufijo>.csv
   csvCapa: (n: number) => `capa-${n}`,
@@ -280,6 +283,7 @@ const en: TextosVisor = {
   alcance: { todo: 'All', capa: 'This layer', corte: 'Current slice' },
   dondeCapa: (n: number, total: number) => `layer ${n} of ${total}`,
   dondeCorte: 'current slice',
+  medida: (n: number) => `${n.toLocaleString('en-US', { maximumFractionDigits: 1 })} blocks`,
   materialesDe: (nombre: string, donde: string) => `Materials for ${nombre || 'the build'}${donde ? ` (${donde})` : ''}`,
   csvCapa: (n: number) => `layer-${n}`,
   csvCorte: 'slice',
