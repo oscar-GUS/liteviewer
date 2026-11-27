@@ -1,11 +1,50 @@
 // Herramienta standalone (repo oscar-GUS/liteviewer): el usuario suelta un
 // .litematic/.schem local y se visualiza en 3D con la UI compartida Viewer3D.
 // El archivo NUNCA sale del navegador. Se embebe en MineLite por iframe.
+//
+// Idioma: español por defecto; con ?lang=en (lo pone /en/herramientas/visor-schematic
+// de MineLite) la página y el visor salen en inglés.
 import { useCallback, useRef, useState } from 'react'
 import { parseSchematicBuffer } from '@/lib/litematic/parse'
 import { Atlas } from '@/lib/litematic/atlas'
 import { ModelDB } from '@/lib/litematic/models'
 import { Viewer3D, type Cargado } from '@/components/schematic/Viewer3D'
+import type { IdiomaVisor } from '@/components/schematic/viewer3dTextos'
+
+export const IDIOMA: IdiomaVisor =
+  new URLSearchParams(window.location.search).get('lang') === 'en' ? 'en' : 'es'
+
+const TEXTOS = {
+  es: {
+    arrastra: 'Arrastra tu schematic aquí',
+    oClick: 'o haz click para seleccionar',
+    soporta: 'Soporta',
+    y: 'y',
+    nuncaSale: 'el archivo nunca sale de tu navegador',
+    subtitulo: 'Visualiza tus schematics en 3D sin subirlos a ningún servidor',
+    cargarOtro: 'Cargar otro',
+    procesando: 'Procesando schematic…',
+    demasiadoGrande: 'Build demasiado grande para previsualizar en 3D. Descárgala para verla en Minecraft.',
+    errorDesconocido: 'Error desconocido',
+    noSePudo: 'No se pudo procesar el archivo',
+    intentarOtro: 'Intentar con otro archivo',
+  },
+  en: {
+    arrastra: 'Drop your schematic here',
+    oClick: 'or click to choose a file',
+    soporta: 'Supports',
+    y: 'and',
+    nuncaSale: 'your file never leaves your browser',
+    subtitulo: 'View your schematics in 3D without uploading them anywhere',
+    cargarOtro: 'Load another',
+    procesando: 'Processing schematic…',
+    demasiadoGrande: 'This build is too big to preview in 3D. Download it to see it in Minecraft.',
+    errorDesconocido: 'Unknown error',
+    noSePudo: "Couldn't process the file",
+    intentarOtro: 'Try another file',
+  },
+}
+const tx = TEXTOS[IDIOMA]
 
 type Estado = 'idle' | 'loading' | 'loaded' | 'error'
 
@@ -40,11 +79,11 @@ function DropZone({ onFile }: { onFile: (file: File) => void }) {
       </div>
 
       <div className="text-center">
-        <p className="font-semibold text-[#F5F5F0]">Arrastra tu schematic aquí</p>
-        <p className="mt-1 text-sm text-[#71717A]">o haz click para seleccionar</p>
+        <p className="font-semibold text-[#F5F5F0]">{tx.arrastra}</p>
+        <p className="mt-1 text-sm text-[#71717A]">{tx.oClick}</p>
         <p className="mt-3 text-xs text-[#52525A]">
-          Soporta <span className="text-[#A1A1AA]">.litematic</span> y <span className="text-[#A1A1AA]">.schem</span>
-          {' '}— el archivo nunca sale de tu navegador
+          {tx.soporta} <span className="text-[#A1A1AA]">.litematic</span> {tx.y} <span className="text-[#A1A1AA]">.schem</span>
+          {' '}— {tx.nuncaSale}
         </p>
       </div>
     </div>
@@ -75,8 +114,8 @@ export default function VisorLocal() {
       }
     } catch (e) {
       setErrorMsg(e instanceof Error && e.message === 'SCHEMATIC_TOO_LARGE'
-        ? 'Build demasiado grande para previsualizar en 3D. Descárgala para verla en Minecraft.'
-        : (e instanceof Error ? e.message : 'Error desconocido'))
+        ? tx.demasiadoGrande
+        : (e instanceof Error ? e.message : tx.errorDesconocido))
       setEstado('error')
     }
   }, [])
@@ -99,7 +138,7 @@ export default function VisorLocal() {
             className="ml-auto flex items-center gap-1.5 text-xs text-[#71717A] hover:text-[#F5F5F0] transition-colors"
           >
             <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 2l8 8M10 2L2 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
-            Cargar otro
+            {tx.cargarOtro}
           </button>
         )}
       </div>
@@ -108,7 +147,7 @@ export default function VisorLocal() {
         <div className="flex flex-col items-center justify-center py-24 px-4">
           <div className="mb-8 text-center">
             <h1 className="text-2xl font-bold text-[#F5F5F0]">Lite Viewer</h1>
-            <p className="mt-2 text-sm text-[#71717A]">Visualiza tus schematics en 3D sin subirlos a ningún servidor</p>
+            <p className="mt-2 text-sm text-[#71717A]">{tx.subtitulo}</p>
           </div>
           <DropZone onFile={handleFile} />
         </div>
@@ -117,7 +156,7 @@ export default function VisorLocal() {
       {estado === 'loading' && (
         <div className="flex flex-col items-center justify-center py-32 gap-4">
           <div className="w-10 h-10 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin" />
-          <p className="text-sm text-[#A1A1AA]">Procesando schematic…</p>
+          <p className="text-sm text-[#A1A1AA]">{tx.procesando}</p>
           <p className="text-xs text-[#52525A]">{fileName}</p>
         </div>
       )}
@@ -128,18 +167,18 @@ export default function VisorLocal() {
             <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.5"/>
             <path d="M12 8v4M12 16h.01" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
           </svg>
-          <p className="text-sm text-[#71717A]">No se pudo procesar el archivo</p>
+          <p className="text-sm text-[#71717A]">{tx.noSePudo}</p>
           {errorMsg && <p className="text-xs text-[#52525A] max-w-sm text-center">{errorMsg}</p>}
           <button onClick={() => setEstado('idle')}
             className="mt-2 px-4 py-2 rounded-lg bg-[#161618] border border-[#2A2A2E] text-sm text-[#A1A1AA] hover:text-[#F5F5F0] hover:border-[#3A3A3F] transition-colors">
-            Intentar con otro archivo
+            {tx.intentarOtro}
           </button>
         </div>
       )}
 
       {estado === 'loaded' && cargado && (
         <div className="relative w-full" style={{ height: 'calc(100vh - 57px)' }}>
-          <Viewer3D cargado={cargado} title={nameNoExt} />
+          <Viewer3D cargado={cargado} title={nameNoExt} idioma={IDIOMA} />
         </div>
       )}
     </main>

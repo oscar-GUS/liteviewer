@@ -2,16 +2,15 @@
 
 // Viewer 3D unificado — UI compartida por el visor integrado (tarjetas) y la herramienta standalone.
 // Recibe el modelo YA cargado ({ model, atlas, db }); cada sitio se encarga de obtenerlo a su manera.
-import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Atlas } from '@/lib/litematic/atlas'
 import { ModelDB } from '@/lib/litematic/models'
 import { asset } from '@/lib/litematic/assets'
 import { loadEntityManifest } from '@/lib/litematic/resources'
 import { SchematicViewer, ViewName, DBL_MS } from '@/lib/litematic/SchematicViewer'
-import { HORA_MIN, HORA_MAX, HORA_SERIE, momentoDelDia } from '@/lib/litematic/showcase'
+import { HORA_MIN, HORA_MAX, HORA_SERIE } from '@/lib/litematic/showcase'
 import { HORA_NORMAL } from '@/lib/litematic/vanillaSky'
-import { materialsOf, migrateChecked, formatStacks, materialsToText, materialsToCsv, type MaterialBox, type MaterialEntry } from '@/lib/litematic/materials'
-import { displayName } from '@/lib/litematic/blockNames'
+import { materialsOf, migrateChecked, type MaterialBox, type MaterialEntry } from '@/lib/litematic/materials'
 import { describeProps } from '@/lib/litematic/blockProps'
 import { getFaceInfo } from '@/lib/litematic/blockTextures'
 import { baseName, getBlockColor, toHex } from '@/lib/litematic/blockColors'
@@ -20,14 +19,19 @@ import { ensureItemAtlas, onItemAtlasLoad, itemIconStyle } from '@/lib/litematic
 import { cellIndex, isAir } from '@/lib/litematic/types'
 import { isTooLargeToRender } from '@/lib/litematic/limits'
 import type { SchematicModel, ContainerInfo, ContainerItem, SignText } from '@/lib/litematic/types'
+import { TEXTOS_VISOR, type IdiomaVisor, type TextosVisor } from './viewer3dTextos'
 
 type ViewMode = 'free' | 'iso' | 'orto'
 
 export interface Cargado { model: SchematicModel; atlas: Atlas; db: ModelDB }
 
 const ORTO_SEQ: ViewName[] = ['top', 'north', 'east', 'south', 'west', 'bottom']
-const ORTO_NAME: Record<string, string> = { top: 'Arriba', north: 'Norte', east: 'Este', south: 'Sur', west: 'Oeste', bottom: 'Abajo' }
-const ORTO_ARIA: Record<string, string> = { top: 'Vista desde arriba', north: 'Vista desde el norte', east: 'Vista desde el este', south: 'Vista desde el sur', west: 'Vista desde el oeste', bottom: 'Vista desde abajo' }
+// Los nombres de las vistas planas están en viewer3dTextos (ortoNombre, ortoAria).
+
+// Textos en el idioma del visor (ver viewer3dTextos). Viewer3D lo pone para todo lo
+// que pinta dentro; sin él (otro sitio que use un panel suelto), en español.
+const TextosCtx = createContext<TextosVisor>(TEXTOS_VISOR.es)
+const useTx = () => useContext(TextosCtx)
 
 // Foco visible con teclado en los controles del visor. MineLite ya lo pone global;
 // el Lite Viewer no.
@@ -44,7 +48,8 @@ const OFF = { background: '#161618', color: '#A1A1AA', borderColor: '#2A2A2E' }
 type Corte = { x: [number, number]; y: [number, number]; z: [number, number] }
 const corteEntero = (m: SchematicModel): Corte => ({ x: [0, m.width - 1], y: [0, m.height - 1], z: [0, m.length - 1] })
 
-const fmt = (n: number) => n.toLocaleString('es-ES')
+// `locale`: el del idioma del visor (tx.locale).
+const fmt = (n: number, locale = 'es-ES') => n.toLocaleString(locale)
 
 // ─── Checklist persistence ────────────────────────────────────────────────────
 
@@ -204,6 +209,7 @@ interface AxisSlicerProps {
 }
 
 function AxisSlicer({ letter, name, color, axisMax, minV, maxV, onChange, onCommit }: AxisSlicerProps) {
+  const tx = useTx()
   const trackRef = useRef<HTMLDivElement>(null)
   const pct = (v: number) => axisMax <= 0 ? 0 : (v / axisMax) * 100
 
@@ -261,9 +267,9 @@ function AxisSlicer({ letter, name, color, axisMax, minV, maxV, onChange, onComm
           <span className="text-[11px] text-[#A1A1AA]">{name}</span>
         </div>
         <div className="flex items-center gap-1">
-          <NumField value={minV} min={0} max={maxV} accent={color} label={`${name}: desde`} onCommit={(v, ya) => onChange(v, maxV, ya)} />
+          <NumField value={minV} min={0} max={maxV} accent={color} label={tx.desde(name)} onCommit={(v, ya) => onChange(v, maxV, ya)} />
           <span className="text-[#8A8A93] text-[11px]" aria-hidden="true">–</span>
-          <NumField value={maxV} min={minV} max={axisMax} accent={color} label={`${name}: hasta`} onCommit={(v, ya) => onChange(minV, v, ya)} />
+          <NumField value={maxV} min={minV} max={axisMax} accent={color} label={tx.hasta(name)} onCommit={(v, ya) => onChange(minV, v, ya)} />
         </div>
       </div>
 
@@ -271,10 +277,10 @@ function AxisSlicer({ letter, name, color, axisMax, minV, maxV, onChange, onComm
         <div className="absolute inset-x-0 top-1/2 h-1.5 -translate-y-1/2 rounded-full" style={{ background: '#2A2A2E' }} />
         <div className="absolute top-1/2 h-1.5 -translate-y-1/2 rounded-full"
           style={{ left: `${pct(minV)}%`, right: `${100 - pct(maxV)}%`, background: cut ? color : '#3F3F46' }} />
-        <div role="slider" tabIndex={0} aria-label={`${name}: desde`} aria-valuemin={0} aria-valuemax={maxV} aria-valuenow={minV}
+        <div role="slider" tabIndex={0} aria-label={tx.desde(name)} aria-valuemin={0} aria-valuemax={maxV} aria-valuenow={minV}
           className={`${thumb} border-2`} style={{ left: `${pct(minV)}%`, background: '#0D0D0F', borderColor: color }}
           onKeyDown={(e) => { const v = sliderKey(e, minV, 0, maxV); if (v !== null) onChange(v, maxV) }} />
-        <div role="slider" tabIndex={0} aria-label={`${name}: hasta`} aria-valuemin={minV} aria-valuemax={axisMax} aria-valuenow={maxV}
+        <div role="slider" tabIndex={0} aria-label={tx.hasta(name)} aria-valuemin={minV} aria-valuemax={axisMax} aria-valuenow={maxV}
           className={thumb} style={{ left: `${pct(maxV)}%`, background: color }}
           onKeyDown={(e) => { const v = sliderKey(e, maxV, minV, axisMax); if (v !== null) onChange(minV, v) }} />
       </div>
@@ -333,10 +339,11 @@ function ThumbSlider({ value, min, max, label, valueText, color = '#F4811F', onC
 
 // ─── Cortes (slicers) ──────────────────────────────────────────────────────────
 
+// El nombre de cada eje (Alto, Ancho, Largo) está en viewer3dTextos (ejes).
 const SLICE_AXES = [
-  { axis: 'y' as const, letter: 'Y', name: 'Alto',  color: '#F4811F' },
-  { axis: 'x' as const, letter: 'X', name: 'Ancho', color: '#F4811F' },
-  { axis: 'z' as const, letter: 'Z', name: 'Largo', color: '#F4811F' },
+  { axis: 'y' as const, letter: 'Y', color: '#F4811F' },
+  { axis: 'x' as const, letter: 'X', color: '#F4811F' },
+  { axis: 'z' as const, letter: 'Z', color: '#F4811F' },
 ]
 
 // El corte vive en Viewer3D (los atajos de teclado suben y bajan la capa); aquí
@@ -354,13 +361,14 @@ function SlicersPanel({ model, corte, abierto, onAbierto, estrecho, sinAlto = fa
   onCambio: (axis: 'x' | 'y' | 'z', min: number, max: number, ya?: boolean) => void
   onQuitar: () => void; onSoltar: () => void
 }) {
+  const tx = useTx()
   const dimMax = { x: model.width - 1, y: model.height - 1, z: model.length - 1 }
   const ejes = sinAlto ? SLICE_AXES.filter((a) => a.axis !== 'y') : SLICE_AXES
   const active = ejes.some(({ axis: a }) => corte[a][0] !== 0 || corte[a][1] !== dimMax[a])
   const collapsed = !abierto
 
   return (
-    <div className="absolute z-10 flex flex-col gap-3 p-4" role="group" aria-label="Cortes"
+    <div className="absolute z-10 flex flex-col gap-3 p-4" role="group" aria-label={tx.cortes}
       // Minimizado en pantalla estrecha va abajo: en medio tapaba justo el centro,
       // que es donde queda la build (y el bloque al que te acercas con doble toque).
       style={{ left: 14, ...(collapsed && estrecho ? { bottom: 14 + abajo }
@@ -370,12 +378,12 @@ function SlicersPanel({ model, corte, abierto, onAbierto, estrecho, sinAlto = fa
                background: 'rgba(22,22,24,.94)', backdropFilter: 'blur(8px)',
                border: '1px solid #2a2a2e', borderRadius: 16, boxShadow: '0 10px 34px rgba(0,0,0,.4)' }}>
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-widest text-[#A1A1AA]">Cortes</span>
+        <span className="text-[11px] font-semibold uppercase tracking-widest text-[#A1A1AA]">{tx.cortes}</span>
         <div className="flex items-center gap-2">
           <span className="text-[10px] tabular-nums text-[#8A8A93]">{model.width}×{model.height}×{model.length}</span>
           <button type="button" onClick={() => onAbierto(collapsed)}
             className={`flex items-center justify-center w-6 h-6 rounded text-[#A1A1AA] hover:text-[#F5F5F0] transition-colors ${FOCO}`}
-            aria-expanded={!collapsed} aria-label={collapsed ? 'Abrir los cortes' : 'Minimizar los cortes'} title={collapsed ? 'Abrir' : 'Minimizar'}>
+            aria-expanded={!collapsed} aria-label={collapsed ? tx.abrirCortes : tx.minimizarCortes} title={collapsed ? tx.abrir : tx.minimizar}>
             <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
               <path d={collapsed ? 'M2 4l4 4 4-4' : 'M2 8l4-4 4 4'} stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
             </svg>
@@ -387,8 +395,8 @@ function SlicersPanel({ model, corte, abierto, onAbierto, estrecho, sinAlto = fa
         <>
           {/* Separados lo mismo que los campos de su pista (ver AxisSlicer). */}
           <div className="flex flex-col gap-2.5">
-            {ejes.map(({ axis, letter, name, color }) => (
-              <AxisSlicer key={axis} letter={letter} name={name} color={color}
+            {ejes.map(({ axis, letter, color }) => (
+              <AxisSlicer key={axis} letter={letter} name={tx.ejes[axis]} color={color}
                 axisMax={dimMax[axis]} minV={corte[axis][0]} maxV={corte[axis][1]}
                 onChange={(min, max, ya) => onCambio(axis, min, max, ya)} onCommit={onSoltar} />
             ))}
@@ -399,7 +407,7 @@ function SlicersPanel({ model, corte, abierto, onAbierto, estrecho, sinAlto = fa
             style={active
               ? { color: '#F5F5F0', background: '#1C1C1F', borderColor: '#2A2A2E', cursor: 'pointer' }
               : { color: '#8A8A93', background: 'transparent', borderColor: '#232327', cursor: 'default' }}>
-            Quitar cortes
+            {tx.quitarCortes}
           </button>
         </>
       )}
@@ -412,8 +420,9 @@ function SlicersPanel({ model, corte, abierto, onAbierto, estrecho, sinAlto = fa
 // De qué parte de la build es la lista: toda, la capa (la de capa a capa, o la de
 // arriba del corte) o lo que deja ver el corte.
 type Alcance = 'todo' | 'capa' | 'corte'
-const ALCANCES: { v: Alcance; label: string }[] = [
-  { v: 'todo', label: 'Todo' }, { v: 'capa', label: 'Esta capa' }, { v: 'corte', label: 'Corte actual' },
+// La etiqueta de cada uno está en viewer3dTextos (alcance).
+const ALCANCES: { v: Alcance }[] = [
+  { v: 'todo' }, { v: 'capa' }, { v: 'corte' },
 ]
 
 // `grande`: build demasiado grande para dibujarla. Entonces es lo único que hay:
@@ -435,7 +444,16 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
   corte: Corte; capaY: number; capa: { n: number; total: number }; cortado: boolean; abajo?: number
   resaltado: string | null; onResaltar?: (key: string | null, pals: number[]) => void
 }) {
+  const tx = useTx()
   const todo = useMemo(() => materialsOf(model), [model])
+  // materialsOf pone el nombre en español; en otro idioma se cambia aquí y se
+  // reordenan los empates por el nombre nuevo (lib/litematic no se toca: es del
+  // Lite Viewer). En español la lista es la misma, sin copiarla.
+  const localizar = useCallback((lista: MaterialEntry[]): MaterialEntry[] => {
+    if (tx === TEXTOS_VISOR.es) return lista
+    return lista.map((e) => ({ ...e, name: tx.nombre(e.key) }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, tx.locale))
+  }, [tx])
   const [checked, setChecked] = useState<Set<string>>(() => loadChecked(model, todo.entries))
   useEffect(() => { setChecked(loadChecked(model, todo.entries)) }, [model, todo])
   const [copiado, setCopiado] = useState<'si' | 'no' | null>(null)
@@ -450,11 +468,11 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
     const box: MaterialBox = alcance === 'capa' ? { x: corteD.x, y: [capaY, capaY], z: corteD.z } : corteD
     return materialsOf(model, box)
   }, [alcance, todo, model, corteD, capaY])
-  const entries = lista.entries
+  const entries = useMemo(() => localizar(lista.entries), [localizar, lista])
   const conCasillas = alcance === 'todo'
   // Dónde va un material: sus bloques en toda la build (aunque la lista sea de una capa).
   const palsDe = useMemo(() => new Map(todo.entries.map((e) => [e.key, e.pals])), [todo])
-  const nombreResaltado = resaltado && onResaltar ? todo.entries.find((e) => e.key === resaltado)?.name ?? null : null
+  const nombreResaltado = resaltado && onResaltar && todo.entries.some((e) => e.key === resaltado) ? tx.nombre(resaltado) : null
 
   function toggle(key: string) {
     setChecked(prev => {
@@ -466,16 +484,16 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
   }
   function clearAll() { setChecked(new Set()); saveChecked(model, new Set()) }
 
-  const dondeTxt = alcance === 'capa' ? `capa ${capa.n} de ${capa.total}` : alcance === 'corte' ? 'corte actual' : ''
+  const dondeTxt = alcance === 'capa' ? tx.dondeCapa(capa.n, capa.total) : alcance === 'corte' ? tx.dondeCorte : ''
   async function copiarLista() {
-    const ok = await copiar(materialsToText(`Materiales de ${title || model.name || 'la build'}${dondeTxt ? ` (${dondeTxt})` : ''}`, entries))
+    const ok = await copiar(tx.listaTexto(tx.materialesDe(title || model.name || '', dondeTxt), entries))
     setCopiado(ok ? 'si' : 'no')
     setTimeout(() => setCopiado(null), 1800)
   }
   function descargarCsv() {
     const base = slug(title || model.name || '') || 'schematic'
-    const sufijo = alcance === 'capa' ? `capa-${capa.n}` : alcance === 'corte' ? 'corte' : 'materiales'
-    descargar(materialsToCsv(entries, conCasillas ? checked : undefined), 'text/csv;charset=utf-8', `${base}-${sufijo}.csv`)
+    const sufijo = alcance === 'capa' ? tx.csvCapa(capa.n) : alcance === 'corte' ? tx.csvCorte : tx.csvMateriales
+    descargar(tx.csv(entries, conCasillas ? checked : undefined), 'text/csv;charset=utf-8', `${base}-${sufijo}.csv`)
   }
 
   const btn = `text-[11px] font-semibold text-[#F4811F] px-2 py-0.5 rounded-md border border-[#2A2A2E] bg-[#1C1C1F] hover:border-[#F4811F] transition-colors ${FOCO}`
@@ -484,7 +502,7 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
     : `${model.width} × ${model.height} × ${model.length}`
 
   return (
-    <div className="absolute z-10 flex flex-col overflow-hidden" role="group" aria-label="Materiales"
+    <div className="absolute z-10 flex flex-col overflow-hidden" role="group" aria-label={tx.materiales}
       // Abajo deja sitio a la brújula (y, en pantalla estrecha, al chip de Cortes).
       style={{ top: 60, maxHeight: grande ? 'calc(100% - 76px)' : `calc(100% - ${148 + abajo}px)`, display: oculto ? 'none' : undefined,
                ...(grande ? { left: '50%', transform: 'translateX(-50%)', width: 'min(92vw, 420px)' } : { right: 12, width: collapsed ? 'auto' : 'min(86vw, 300px)' }),
@@ -496,31 +514,31 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
             <path d="M2 7l10 5 10-5M12 12v10" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"/>
           </svg>
           <p className="text-[12px] leading-snug text-[#A1A1AA]">
-            <span className="font-semibold text-[#F5F5F0]">Demasiado grande para verla en 3D.</span>{' '}
-            El navegador no puede dibujar {fmt(model.totalBlocks)} bloques, pero aquí tienes todo lo que lleva.
+            <span className="font-semibold text-[#F5F5F0]">{tx.demasiadoGrandeTitulo}</span>{' '}
+            {tx.demasiadoGrandeTexto(fmt(model.totalBlocks, tx.locale))}
           </p>
         </div>
       )}
       {/* Cabecera */}
       <div className="p-3.5 shrink-0" style={{ borderBottom: collapsed ? 'none' : '1px solid #2A2A2E' }}>
         <div className="flex items-center justify-between gap-2 mb-1.5">
-          <span className="text-[11px] font-semibold uppercase tracking-widest text-[#A1A1AA]">Materiales</span>
+          <span className="text-[11px] font-semibold uppercase tracking-widest text-[#A1A1AA]">{tx.materiales}</span>
           <div className="flex items-center gap-1.5">
             {!collapsed && (
               <>
                 <button type="button" onClick={() => void copiarLista()} aria-live="polite"
-                  title="Copiar la lista (Piedra: 3 stacks + 12) para pegarla en un bloc de notas o en Discord" className={btn}>
-                  {copiado === 'si' ? 'Copiado' : copiado === 'no' ? 'No se pudo' : 'Copiar'}
+                  title={tx.copiarTitulo} className={btn}>
+                  {copiado === 'si' ? tx.copiado : copiado === 'no' ? tx.noSePudo : tx.copiar}
                 </button>
-                <button type="button" onClick={descargarCsv} title="Descargar la lista en CSV (se abre con Excel o Google Sheets)"
-                  aria-label="Descargar CSV" className={btn}>
+                <button type="button" onClick={descargarCsv} title={tx.csvTitulo}
+                  aria-label={tx.csvAria} className={btn}>
                   CSV
                 </button>
               </>
             )}
             <button type="button" onClick={() => onAbierto(collapsed)}
               className={`flex items-center justify-center w-6 h-6 rounded text-[#A1A1AA] hover:text-[#F5F5F0] transition-colors ${FOCO}`}
-              aria-expanded={!collapsed} aria-label={collapsed ? 'Abrir los materiales' : 'Minimizar los materiales'} title={collapsed ? 'Abrir' : 'Minimizar'}>
+              aria-expanded={!collapsed} aria-label={collapsed ? tx.abrirMateriales : tx.minimizarMateriales} title={collapsed ? tx.abrir : tx.minimizar}>
               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
                 <path d={collapsed ? 'M2 4l4 4 4-4' : 'M2 8l4-4 4 4'} stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"/>
               </svg>
@@ -529,45 +547,45 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
         </div>
         {/* De qué parte es la lista (sin 3D no hay capas ni cortes que elegir). */}
         {!collapsed && !grande && (
-          <div role="radiogroup" aria-label="Materiales de" className="flex mb-2.5 rounded-lg overflow-hidden border border-[#2A2A2E]" style={{ background: '#0F0F11' }}>
-            {ALCANCES.map(({ v, label }, i) => {
+          <div role="radiogroup" aria-label={tx.materialesDeAria} className="flex mb-2.5 rounded-lg overflow-hidden border border-[#2A2A2E]" style={{ background: '#0F0F11' }}>
+            {ALCANCES.map(({ v }, i) => {
               const off = v === 'corte' && !cortado
               return (
                 <button key={v} type="button" role="radio" aria-checked={alcance === v} disabled={off}
-                  title={off ? 'No hay corte: es lo mismo que Todo' : undefined}
+                  title={off ? tx.sinCorte : undefined}
                   onClick={() => onAlcance(v)}
                   className={`flex-1 px-1.5 py-1.5 text-[12px] font-medium whitespace-nowrap transition-colors disabled:opacity-40 ${i > 0 ? 'border-l border-[#2A2A2E]' : ''} ${FOCO_DENTRO}`}
                   style={alcance === v ? { background: '#F4811F', color: '#0d0d0f' } : { color: '#A1A1AA' }}>
-                  {label}
+                  {tx.alcance[v]}
                 </button>
               )
             })}
           </div>
         )}
         <div className="text-lg font-bold tabular-nums text-[#F5F5F0]">
-          {alcance === 'capa' ? `Capa ${capa.n} de ${capa.total}` : dims}
+          {alcance === 'capa' ? tx.capaDeTotal(capa.n, capa.total) : dims}
         </div>
         <div className="text-xs text-[#A1A1AA] mt-0.5">
-          {alcance === 'todo' ? fmt(model.totalBlocks) : fmt(lista.blocks)} bloques · {entries.length} {entries.length === 1 ? 'tipo' : 'tipos'}
-          {alcance === 'corte' && <> · corte</>}
+          {tx.bloquesTipos(fmt(alcance === 'todo' ? model.totalBlocks : lista.blocks, tx.locale), alcance === 'todo' ? model.totalBlocks : lista.blocks, entries.length)}
+          {alcance === 'corte' && <>{tx.corteSufijo}</>}
         </div>
         {!collapsed && conCasillas && (
           <div className="flex items-center justify-between mt-2 text-xs text-[#A1A1AA]">
-            <span>{entries.filter((e) => checked.has(e.key)).length} / {entries.length} preparados</span>
+            <span>{tx.preparados(entries.filter((e) => checked.has(e.key)).length, entries.length)}</span>
             <button type="button" onClick={clearAll} disabled={checked.size === 0}
               className={`px-2 py-0.5 rounded-md border border-[#2A2A2E] bg-[#1C1C1F] hover:text-[#F5F5F0] hover:border-[#3A3A3F] transition-colors disabled:opacity-50 ${FOCO}`}>
-              Desmarcar todo
+              {tx.desmarcarTodo}
             </button>
           </div>
         )}
         {nombreResaltado && (
           <div className="flex items-center justify-between gap-2 mt-2 text-xs">
             <span className="min-w-0 truncate text-[#F5F5F0]">
-              <span className="text-[#A1A1AA]">Resaltado: </span>{nombreResaltado}
+              <span className="text-[#A1A1AA]">{tx.resaltado}</span>{nombreResaltado}
             </span>
             <button type="button" onClick={() => onResaltar?.(null, [])}
               className={`shrink-0 px-2 py-0.5 rounded-md border border-[#F4811F66] text-[#F4811F] bg-[#F4811F14] hover:bg-[#F4811F26] transition-colors ${FOCO}`}>
-              Quitar
+              {tx.quitar}
             </button>
           </div>
         )}
@@ -577,12 +595,12 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
       {!collapsed && <div className="overflow-y-auto p-1.5" style={{ scrollbarWidth: 'thin', scrollbarColor: '#2a2a2e transparent' }}>
         {entries.length === 0 && (
           <p className="px-2 py-3 text-xs text-[#8A8A93]">
-            {alcance === 'capa' ? 'Esta capa no lleva nada que colocar.' : 'Aquí no hay nada que colocar.'}
+            {alcance === 'capa' ? tx.capaVacia : tx.nadaQueColocar}
           </p>
         )}
         {entries.map(m => {
           const done = conCasillas && checked.has(m.key)
-          const stacks = formatStacks(m.count, m.stack)
+          const stacks = tx.stacks(m.count, m.stack)
           const hi = !!onResaltar && resaltado === m.key
           const casilla = (
             <span className={`w-[18px] h-[18px] shrink-0 rounded-[5px] border flex items-center justify-center transition-colors ${done ? 'bg-[#F4811F] border-[#F4811F]' : 'border-[#3A3A3F]'}`}>
@@ -603,13 +621,13 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
                 <span className={`text-[13px] truncate ${done ? 'line-through' : 'text-[#F5F5F0]'}`}>{m.name}</span>
                 {stacks && <span className="text-[11px] text-[#8A8A93] truncate">{stacks}</span>}
               </span>
-              <span className="text-[13px] font-semibold tabular-nums text-[#F5F5F0]">{fmt(m.count)}</span>
+              <span className="text-[13px] font-semibold tabular-nums text-[#F5F5F0]">{fmt(m.count, tx.locale)}</span>
             </>
           )
           // Sin 3D: toda la fila marca "preparado".
           if (!onResaltar) return (
             <button key={m.key} type="button" role="checkbox" aria-checked={done}
-              aria-label={`${m.name}: ${fmt(m.count)}${stacks ? ` (${stacks})` : ''}`}
+              aria-label={`${m.name}: ${fmt(m.count, tx.locale)}${stacks ? ` (${stacks})` : ''}`}
               onClick={() => toggle(m.key)}
               className={`w-full flex items-center gap-2.5 px-2 py-1.5 rounded-lg text-left select-none transition-opacity hover:bg-[#1C1C1F] ${done ? 'opacity-50' : ''} ${FOCO}`}>
               {casilla}
@@ -620,15 +638,15 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
             <div key={m.key} className={`flex items-center rounded-lg transition-colors ${hi ? 'bg-[#F4811F1F]' : 'hover:bg-[#1C1C1F]'}`}
               style={hi ? { boxShadow: 'inset 2px 0 0 #F4811F' } : undefined}>
               {conCasillas && (
-                <button type="button" role="checkbox" aria-checked={done} aria-label={`Preparado: ${m.name}`}
+                <button type="button" role="checkbox" aria-checked={done} aria-label={tx.preparadoAria(m.name)}
                   onClick={() => toggle(m.key)}
                   className={`w-9 h-9 shrink-0 flex items-center justify-center rounded-lg ${FOCO}`}>
                   {casilla}
                 </button>
               )}
               <button type="button" aria-pressed={hi}
-                aria-label={`${m.name}: ${fmt(m.count)}${stacks ? ` (${stacks})` : ''}. ${hi ? 'Quitar el resaltado' : 'Resaltar dónde va'}`}
-                title={hi ? 'Quitar el resaltado' : 'Resaltar dónde va'}
+                aria-label={`${m.name}: ${fmt(m.count, tx.locale)}${stacks ? ` (${stacks})` : ''}. ${hi ? tx.quitarResaltado : tx.resaltarDonde}`}
+                title={hi ? tx.quitarResaltado : tx.resaltarDonde}
                 onClick={() => onResaltar(hi ? null : m.key, palsDe.get(m.key) ?? m.pals)}
                 className={`flex-1 min-w-0 flex items-center gap-2.5 py-1.5 pr-2 ${conCasillas ? 'pl-0.5' : 'pl-2'} rounded-lg text-left select-none transition-opacity ${done ? 'opacity-50' : ''} ${FOCO}`}>
                 {contenido}
@@ -920,6 +938,7 @@ function containerLayout(base: string, items: ContainerItem[]): { cols: number; 
 function ContainerInventory({ name, content, atlas, db, entityManifest, forceSize, onClose }: {
   name: string; content: ContainerInfo; atlas: Atlas; db: ModelDB | null; entityManifest: EntityManifest | null; forceSize?: number; onClose: () => void
 }) {
+  const tx = useTx()
   useItemAtlasReady()
   const base = baseName(name)
   const layout = containerLayout(base, content.items)
@@ -937,14 +956,14 @@ function ContainerInventory({ name, content, atlas, db, entityManifest, forceSiz
         <div className="flex items-center gap-2.5">
           <BlockIcon atlas={atlas} db={db} entityManifest={entityManifest} name={name} px={28} />
           <div className="flex flex-col leading-tight">
-            <span className="text-[14px] font-semibold text-[#F5F5F0]">{displayName(name)}</span>
+            <span className="text-[14px] font-semibold text-[#F5F5F0]">{tx.nombre(name)}</span>
             <span className="text-[11px] text-[#A1A1AA]">
-              {fmt(content.total)} ítems · {content.slots} {content.slots === 1 ? 'hueco' : 'huecos'}
-              {content.disabled?.length ? ` · ${content.disabled.length} bloqueados` : ''}
+              {tx.inventarioResumen(fmt(content.total, tx.locale), content.total, content.slots)}
+              {content.disabled?.length ? tx.bloqueados(content.disabled.length) : ''}
             </span>
           </div>
           <div className="flex-1" />
-          <button onClick={onClose} aria-label="Cerrar" className="flex items-center justify-center w-6 h-6 rounded text-[#A1A1AA] hover:text-[#F5F5F0] transition-colors">
+          <button onClick={onClose} aria-label={tx.cerrar} className="flex items-center justify-center w-6 h-6 rounded text-[#A1A1AA] hover:text-[#F5F5F0] transition-colors">
             <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 2l8 8M10 2L2 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
           </button>
         </div>
@@ -957,7 +976,7 @@ function ContainerInventory({ name, content, atlas, db, entityManifest, forceSiz
                 style={{ width: 40, height: 40, borderRadius: 6,
                          background: blocked ? '#241719' : '#0F0F11',
                          border: `1px solid ${blocked ? '#5A2E2E' : '#2A2A2E'}` }}
-                title={blocked ? 'Bloqueado' : it ? `${displayName(it.id)} ×${it.count}` : undefined}>
+                title={blocked ? tx.bloqueado : it ? `${tx.nombre(it.id)} ×${it.count}` : undefined}>
                 {it && (
                   <>
                     <BlockIcon atlas={atlas} db={db} entityManifest={entityManifest} name={it.id} px={32} />
@@ -980,11 +999,12 @@ function ContainerInventory({ name, content, atlas, db, entityManifest, forceSiz
 }
 
 function SignBox({ lines }: { lines: string[] }) {
+  const tx = useTx()
   return (
     <div className="rounded-lg px-2.5 py-2 flex flex-col items-center gap-0.5" style={{ background: '#0F0F11', border: '1px solid #2A2A2E' }}>
       {lines.length
         ? lines.map((l, i) => <span key={i} className="text-[12px] text-center text-[#F5F5F0]" style={{ minHeight: 14, lineHeight: '14px' }}>{l || ' '}</span>)
-        : <span className="text-[12px] italic text-[#8A8A93]">(vacío)</span>}
+        : <span className="text-[12px] italic text-[#8A8A93]">{tx.vacio}</span>}
     </div>
   )
 }
@@ -1003,6 +1023,7 @@ function SelectedBlockPanel({ picked, atlas, db, entityManifest, capaDe, medida,
   panelRef?: React.Ref<HTMLDivElement>
   onOpenInventory: () => void; onClose: () => void
 }) {
+  const tx = useTx()
   const props = describeProps(picked.name, picked.properties)
   // Recién salido no recoge el puntero: el segundo toque de un doble toque sobre un
   // bloque que queda donde sale el panel tiene que llegar al lienzo (que acerca la
@@ -1022,7 +1043,7 @@ function SelectedBlockPanel({ picked, atlas, db, entityManifest, capaDe, medida,
       style={{ left: 14, top: 56, minWidth: 210, maxWidth: 'min(360px, calc(100% - 28px))', maxHeight: `calc(100% - ${72 + abajo}px)`, overflowY: 'auto', pointerEvents: frio ? 'none' : undefined,
                background: 'rgba(22,22,24,.94)', backdropFilter: 'blur(8px)',
                border: '1px solid #2a2a2e', borderRadius: 16, boxShadow: '0 10px 34px rgba(0,0,0,.4)' }}>
-      <button onClick={onClose} aria-label="Cerrar"
+      <button onClick={onClose} aria-label={tx.cerrar}
         className="absolute top-2.5 right-2.5 flex items-center justify-center w-5 h-5 rounded text-[#8A8A93] hover:text-[#F5F5F0] transition-colors">
         <svg width="11" height="11" viewBox="0 0 12 12" fill="none">
           <path d="M2 2l8 8M10 2L2 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
@@ -1032,17 +1053,17 @@ function SelectedBlockPanel({ picked, atlas, db, entityManifest, capaDe, medida,
       <div className="flex items-center gap-3 pr-5">
         <BlockIcon atlas={atlas} db={db} entityManifest={entityManifest} name={picked.name} properties={picked.properties} />
         <div className="flex flex-col gap-0.5 min-w-0">
-          <span className="text-[15px] font-semibold text-[#F5F5F0] leading-tight truncate" title={displayName(picked.name)}>{displayName(picked.name)}</span>
+          <span className="text-[15px] font-semibold text-[#F5F5F0] leading-tight truncate" title={tx.nombre(picked.name)}>{tx.nombre(picked.name)}</span>
           <span className="text-[11px] text-[#8A8A93] font-mono leading-tight truncate" title={picked.name}>{picked.name}</span>
         </div>
       </div>
 
       {/* Dónde está: coordenadas desde la esquina del schematic (0, 0, 0) y su capa. */}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] tabular-nums" title="Coordenadas desde la esquina del schematic">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] tabular-nums" title={tx.coordenadas}>
         <span><span className="text-[#8A8A93]">x</span> <span className="text-[#F5F5F0] font-medium">{picked.x}</span></span>
         <span><span className="text-[#8A8A93]">y</span> <span className="text-[#F5F5F0] font-medium">{picked.y}</span></span>
         <span><span className="text-[#8A8A93]">z</span> <span className="text-[#F5F5F0] font-medium">{picked.z}</span></span>
-        <span className="text-[#F4811F] font-medium">capa {capaDe(picked.y)}</span>
+        <span className="text-[#F4811F] font-medium">{tx.capaMinus(capaDe(picked.y))}</span>
       </div>
 
       {picked.content && (
@@ -1053,17 +1074,17 @@ function SelectedBlockPanel({ picked, atlas, db, entityManifest, capaDe, medida,
             <rect x="1.5" y="3" width="11" height="9" rx="1" stroke="currentColor" strokeWidth="1.3"/>
             <path d="M1.5 6.5h11M7 6.5v5.5" stroke="currentColor" strokeWidth="1.3"/>
           </svg>
-          Inventario · {fmt(picked.content.total)} ítems
+          {tx.inventarioItems(fmt(picked.content.total, tx.locale))}
         </button>
       )}
 
       {picked.sign && (
         <div className="flex flex-col gap-1.5 pt-3" style={{ borderTop: '1px solid #232327' }}>
-          {picked.sign.back.length > 0 && <span className="text-[10px] uppercase tracking-wide text-[#8A8A93]">Frente</span>}
+          {picked.sign.back.length > 0 && <span className="text-[10px] uppercase tracking-wide text-[#8A8A93]">{tx.frente}</span>}
           <SignBox lines={picked.sign.front} />
           {picked.sign.back.length > 0 && (
             <>
-              <span className="text-[10px] uppercase tracking-wide text-[#8A8A93] mt-1">Detrás</span>
+              <span className="text-[10px] uppercase tracking-wide text-[#8A8A93] mt-1">{tx.detras}</span>
               <SignBox lines={picked.sign.back} />
             </>
           )}
@@ -1090,29 +1111,29 @@ function SelectedBlockPanel({ picked, atlas, db, entityManifest, capaDe, medida,
               <path d="M3 17 17 3l4 4L7 21l-4-4Z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"/>
               <path d="M7 13l2 2M10 10l2 2M13 7l2 2" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/>
             </svg>
-            Medir distancia
+            {tx.medirDistancia}
           </button>
         ) : (
           <>
             {!b ? (
-              <span className="text-[12px] text-[#5EC8F2]" role="status">Ahora toca el otro bloque.</span>
+              <span className="text-[12px] text-[#5EC8F2]" role="status">{tx.tocaOtro}</span>
             ) : (
               // Compacto: las cotas (por eje, contando los dos bloques, y en línea recta)
               // van dibujadas en la propia línea, en el visor.
               <div className="flex flex-col gap-1.5 text-[12px] tabular-nums" role="status">
                 <div className={fila}>
-                  <span className="text-[#8A8A93]">Hasta</span>
-                  <span className="text-[#5EC8F2] font-medium truncate" title={b.name}>{displayName(b.name)} ({coordTxt(b)})</span>
+                  <span className="text-[#8A8A93]">{tx.hastaBloque}</span>
+                  <span className="text-[#5EC8F2] font-medium truncate" title={b.name}>{tx.nombre(b.name)} ({coordTxt(b)})</span>
                 </div>
                 <span className="text-[#F5F5F0] font-medium">
-                  <span style={{ color: '#F0624D' }}>{d!.x + 1}</span> × <span style={{ color: '#5BCB6E' }}>{d!.y + 1}</span> × <span style={{ color: '#4E9BF7' }}>{d!.z + 1}</span> bloques
-                  <span className="text-[#8A8A93] font-normal"> · {Math.hypot(d!.x, d!.y, d!.z).toLocaleString('es-ES', { maximumFractionDigits: 1 })} en línea recta</span>
+                  <span style={{ color: '#F0624D' }}>{d!.x + 1}</span> × <span style={{ color: '#5BCB6E' }}>{d!.y + 1}</span> × <span style={{ color: '#4E9BF7' }}>{d!.z + 1}</span>{tx.bloquesSufijo}
+                  <span className="text-[#8A8A93] font-normal"> · {tx.enLineaRecta(Math.hypot(d!.x, d!.y, d!.z).toLocaleString(tx.locale, { maximumFractionDigits: 1 }))}</span>
                 </span>
               </div>
             )}
             <button type="button" onClick={() => onMedir(false)}
               className={`self-start text-[12px] font-medium px-2.5 py-1.5 rounded-lg border border-[#2A2A2E] bg-[#1C1C1F] text-[#A1A1AA] hover:text-[#F5F5F0] transition-colors ${FOCO}`}>
-              {b ? 'Terminar de medir' : 'Cancelar'}
+              {b ? tx.terminarMedir : tx.cancelar}
             </button>
           </>
         )}
@@ -1137,6 +1158,8 @@ function Kbd({ children }: { children: React.ReactNode }) {
 // En la libre, el izquierdo mira (primera persona) y el derecho gira alrededor del
 // centro de lo que se ve.
 function AyudaPanel({ tactil, teclado, vista, onClose }: { tactil: boolean; teclado: boolean; vista: ViewMode; onClose: () => void }) {
+  const tx = useTx()
+  const t = tx.ayuda
   const libre = vista === 'free'
   const fila = (k: React.ReactNode, v: string) => (
     <div className="flex items-baseline gap-3 text-[12px] leading-snug">
@@ -1145,12 +1168,12 @@ function AyudaPanel({ tactil, teclado, vista, onClose }: { tactil: boolean; tecl
     </div>
   )
   return (
-    <div role="dialog" aria-label="Cómo mover el visor" className="absolute z-20 flex flex-col gap-3 p-4"
+    <div role="dialog" aria-label={t.aria} className="absolute z-20 flex flex-col gap-3 p-4"
       style={{ right: 16, bottom: 16, width: 'min(calc(100% - 32px), 410px)', maxHeight: 'calc(100% - 80px)', overflowY: 'auto',
                background: 'rgba(22,22,24,.97)', border: '1px solid #2a2a2e', borderRadius: 16, boxShadow: '0 20px 60px rgba(0,0,0,.5)' }}>
       <div className="flex items-center justify-between gap-3">
-        <span className="text-[13px] font-semibold text-[#F5F5F0]">Cómo moverte</span>
-        <button type="button" onClick={onClose} aria-label="Cerrar la ayuda"
+        <span className="text-[13px] font-semibold text-[#F5F5F0]">{t.titulo}</span>
+        <button type="button" onClick={onClose} aria-label={t.cerrar}
           className={`flex items-center justify-center w-6 h-6 rounded text-[#A1A1AA] hover:text-[#F5F5F0] transition-colors ${FOCO}`}>
           <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2 2l8 8M10 2L2 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/></svg>
         </button>
@@ -1158,47 +1181,47 @@ function AyudaPanel({ tactil, teclado, vista, onClose }: { tactil: boolean; tecl
       <div className="flex flex-col gap-1.5">
         {tactil ? (
           <>
-            {fila('Un dedo', libre ? 'Girar alrededor del centro de la build' : 'Desplazar')}
-            {fila('Dos dedos', 'Acercar, alejar y desplazar')}
-            {fila('Doble toque', 'Acercarte a un bloque')}
-            {fila('Un toque', 'Ver qué bloque es')}
+            {fila(t.unDedo, libre ? t.girarCentro : t.desplazar)}
+            {fila(t.dosDedos, t.acercarAlejarDesplazar)}
+            {fila(t.dobleToque, t.acercarteBloque)}
+            {fila(t.unToque, t.queBloque)}
           </>
         ) : (
           <>
             {libre ? (
               <>
-                {fila('Arrastrar', 'Mirar alrededor, sin moverte')}
-                {fila('Botón derecho', 'Girar alrededor del centro de la build')}
-                {fila(<span>Central o <span className="whitespace-nowrap">Mayús + derecho</span></span>, 'Desplazar')}
+                {fila(t.arrastrar, t.mirarAlrededor)}
+                {fila(t.botonDerecho, t.girarCentro)}
+                {fila(<span>{t.centralO} <span className="whitespace-nowrap">{t.mayusDerecho}</span></span>, t.desplazar)}
               </>
             ) : (
               <>
-                {fila('Arrastrar', 'Desplazar')}
-                {fila('Botón derecho', 'Desplazar')}
+                {fila(t.arrastrar, t.desplazar)}
+                {fila(t.botonDerecho, t.desplazar)}
               </>
             )}
-            {fila('Rueda', 'Acercar y alejar hacia el cursor')}
-            {fila('Doble clic', 'Acercarte a un bloque')}
-            {fila('Clic', 'Ver qué bloque es')}
+            {fila(t.rueda, t.acercarCursor)}
+            {fila(t.dobleClic, t.acercarteBloque)}
+            {fila(t.clic, t.queBloque)}
           </>
         )}
       </div>
       {teclado && (
         <div className="flex flex-col gap-1.5 pt-3" style={{ borderTop: '1px solid #232327' }}>
-          <span className="text-[11px] font-semibold uppercase tracking-widest text-[#A1A1AA]">Atajos</span>
-          {fila(<span className="inline-flex flex-wrap items-center gap-1"><Kbd>↑</Kbd><Kbd>↓</Kbd><span className="text-[#A1A1AA] font-normal">o</span><Kbd>[</Kbd><Kbd>]</Kbd></span>, 'Subir o bajar una capa (la del corte de altura, o la de capa a capa)')}
-          {fila(<Kbd>C</Kbd>, 'Capa a capa: una capa entera, la de debajo en fantasma y lo de arriba oculto')}
-          {fila(<span className="inline-flex items-center gap-1"><Kbd>1</Kbd><Kbd>2</Kbd><Kbd>3</Kbd></span>, 'Vista libre, isométrica y plana')}
-          {fila(<Kbd>R</Kbd>, 'Reajustar la cámara')}
-          {fila(<Kbd>P</Kbd>, 'Hacer una foto')}
-          {fila(<Kbd>?</Kbd>, 'Abrir o cerrar esta ayuda')}
-          {libre && fila('Vuelo WASD', 'Encendido de serie (se apaga con su botón): WASD te mueve y Espacio y Mayús suben y bajan')}
+          <span className="text-[11px] font-semibold uppercase tracking-widest text-[#A1A1AA]">{t.atajos}</span>
+          {fila(<span className="inline-flex flex-wrap items-center gap-1"><Kbd>↑</Kbd><Kbd>↓</Kbd><span className="text-[#A1A1AA] font-normal">{t.o}</span><Kbd>[</Kbd><Kbd>]</Kbd></span>, t.subirBajarCapa)}
+          {fila(<Kbd>C</Kbd>, tx.capaACapaDesc)}
+          {fila(<span className="inline-flex items-center gap-1"><Kbd>1</Kbd><Kbd>2</Kbd><Kbd>3</Kbd></span>, t.vistas)}
+          {fila(<Kbd>R</Kbd>, t.reajustarCamara)}
+          {fila(<Kbd>P</Kbd>, t.hacerFoto)}
+          {fila(<Kbd>?</Kbd>, t.abrirCerrar)}
+          {libre && fila(tx.vueloWasd, t.vueloDesc)}
         </div>
       )}
       <button type="button" onClick={onClose}
         className={`self-end px-3 py-1.5 rounded-lg text-[12px] font-semibold transition-colors hover:brightness-110 ${FOCO}`}
         style={{ background: '#F4811F', color: '#0d0d0f' }}>
-        Entendido
+        {t.entendido}
       </button>
     </div>
   )
@@ -1217,6 +1240,7 @@ function CapaPanel({ n, total, y, hecha, hechas, estrecho, derecha = 0, panelRef
   panelRef: React.Ref<HTMLDivElement>
   onIr: (n: number) => void; onPaso: (d: number) => void; onHecha: () => void; onSalir: () => void
 }) {
+  const tx = useTx()
   const [draft, setDraft] = useState(String(n))
   useEffect(() => { setDraft(String(n)) }, [n])
   // Con el valor del campo y no el del estado: escribir y salir pueden ir en el mismo tic.
@@ -1233,20 +1257,20 @@ function CapaPanel({ n, total, y, hecha, hechas, estrecho, derecha = 0, panelRef
   const pct = total ? Math.min(100, (hechas / total) * 100) : 0
 
   return (
-    <div ref={panelRef} role="group" aria-label="Capa a capa" className="absolute z-10 flex flex-col gap-2 p-2.5"
+    <div ref={panelRef} role="group" aria-label={tx.capaACapa} className="absolute z-10 flex flex-col gap-2 p-2.5"
       style={{ bottom: 12, ...(estrecho ? { left: 8, right: 8 }
                 : derecha ? { left: 8, right: derecha, marginLeft: 'auto', marginRight: 'auto', width: `min(400px, calc(100% - ${8 + derecha}px))` }
                 : { left: '50%', transform: 'translateX(-50%)', width: 400 }),
                background: 'rgba(22,22,24,.96)', backdropFilter: 'blur(8px)',
                border: '1px solid #2a2a2e', borderRadius: 16, boxShadow: '0 10px 34px rgba(0,0,0,.45)' }}>
       <div className="flex items-center gap-2">
-        <button type="button" onClick={() => onPaso(-1)} disabled={n <= 1} aria-label="Bajar una capa" title="Bajar una capa (↓)" className={paso}>
+        <button type="button" onClick={() => onPaso(-1)} disabled={n <= 1} aria-label={tx.bajarCapa} title={`${tx.bajarCapa} (↓)`} className={paso}>
           <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M4 9h10" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/></svg>
         </button>
         <div className="flex-1 min-w-0 flex flex-col items-center leading-tight">
-          <span className="text-[10px] font-semibold uppercase tracking-widest text-[#A1A1AA]">Capa <span className="normal-case tracking-normal font-medium text-[#8A8A93]">· y {y}</span></span>
+          <span className="text-[10px] font-semibold uppercase tracking-widest text-[#A1A1AA]">{tx.capa} <span className="normal-case tracking-normal font-medium text-[#8A8A93]">· y {y}</span></span>
           <span className="flex items-baseline justify-center text-lg font-bold tabular-nums text-[#F5F5F0]">
-            <input value={draft} inputMode="numeric" aria-label={`Capa, de 1 a ${total}`}
+            <input value={draft} inputMode="numeric" aria-label={tx.capaCampo(total)}
               onChange={(e) => setDraft(e.target.value.replace(/[^0-9]/g, '').slice(0, 5))}
               onFocus={(e) => e.currentTarget.select()}
               onBlur={(e) => commit(e.currentTarget.value)}
@@ -1260,10 +1284,10 @@ function CapaPanel({ n, total, y, hecha, hechas, estrecho, derecha = 0, panelRef
             <span className="ml-1 text-[#8A8A93] font-semibold">/ {total}</span>
           </span>
         </div>
-        <button type="button" onClick={() => onPaso(1)} disabled={n >= total} aria-label="Subir una capa" title="Subir una capa (↑)" className={paso}>
+        <button type="button" onClick={() => onPaso(1)} disabled={n >= total} aria-label={tx.subirCapa} title={`${tx.subirCapa} (↑)`} className={paso}>
           <svg width="18" height="18" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M4 9h10M9 4v10" stroke="currentColor" strokeWidth="2" strokeLinecap="round"/></svg>
         </button>
-        <button type="button" onClick={onSalir} aria-label="Salir de capa a capa" title="Salir de capa a capa (C)"
+        <button type="button" onClick={onSalir} aria-label={tx.salirCapas} title={`${tx.salirCapas} (C)`}
           className={`flex items-center justify-center w-9 h-9 shrink-0 rounded-lg text-[#A1A1AA] hover:text-[#F5F5F0] transition-colors ${FOCO}`}>
           <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2 2l8 8M10 2L2 10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg>
         </button>
@@ -1280,12 +1304,12 @@ function CapaPanel({ n, total, y, hecha, hechas, estrecho, derecha = 0, panelRef
               </svg>
             )}
           </span>
-          Capa hecha
+          {tx.capaHecha}
         </button>
         <div className="flex-1 min-w-0 flex flex-col gap-1">
-          <span className="text-[12px] text-[#A1A1AA] tabular-nums truncate">{hechas} de {total} capas hechas</span>
+          <span className="text-[12px] text-[#A1A1AA] tabular-nums truncate">{tx.capasHechasDe(hechas, total)}</span>
           <div className="h-1.5 rounded-full overflow-hidden" style={{ background: '#2A2A2E' }}
-            role="progressbar" aria-label="Capas hechas" aria-valuemin={0} aria-valuemax={total} aria-valuenow={hechas}>
+            role="progressbar" aria-label={tx.capasHechas} aria-valuemin={0} aria-valuemax={total} aria-valuenow={hechas}>
             <div className="h-full rounded-full" style={{ width: `${pct}%`, background: '#F4811F' }} />
           </div>
         </div>
@@ -1300,10 +1324,11 @@ function CapaPanel({ n, total, y, hecha, hechas, estrecho, derecha = 0, panelRef
 // mueve el visor directamente (onHeading) y no React, que en un giro repintaría
 // todo el visor en cada frame. Las letras se quedan derechas.
 const BR = 60, BR_R = 19
-const BR_LETRAS = ['N', 'E', 'S', 'O']
+// Las letras (N, E, S, O) están en viewer3dTextos (brujulaLetras).
 const brPos = (a: number) => `translate(${(Math.sin(a) * BR_R).toFixed(1)}px, ${(-Math.cos(a) * BR_R).toFixed(1)}px)`
 
 function Brujula({ registra, abajo }: { registra: (fn: ((h: number) => void) | null) => void; abajo: number }) {
+  const tx = useTx()
   const ref = useRef<HTMLDivElement>(null)
   useEffect(() => {
     registra((h) => {
@@ -1316,14 +1341,14 @@ function Brujula({ registra, abajo }: { registra: (fn: ((h: number) => void) | n
     return () => registra(null)
   }, [registra])
   return (
-    <div ref={ref} role="img" aria-label="Brújula: dónde quedan el norte, el este, el sur y el oeste" className="absolute z-10 pointer-events-none select-none"
+    <div ref={ref} role="img" aria-label={tx.brujula} className="absolute z-10 pointer-events-none select-none"
       style={{ right: 14, bottom: 14 + abajo, width: BR, height: BR }}>
       <div className="absolute inset-0 rounded-full" style={{ background: 'rgba(13,13,15,.72)', border: '1px solid #2A2A2E' }} />
       <svg data-aguja="" width={BR} height={BR} viewBox="0 0 60 60" className="absolute inset-0" aria-hidden="true">
         <path d="M30 20 33 30h-6Z" fill="#F4811F" />
         <path d="M30 40 33 30h-6Z" fill="#52525A" />
       </svg>
-      {BR_LETRAS.map((l, i) => (
+      {tx.brujulaLetras.map((l, i) => (
         <span key={l} data-rumbo={i} aria-hidden="true" className="absolute text-[11px] font-bold leading-none text-center"
           style={{ left: BR / 2 - 5, top: BR / 2 - 5.5, width: 10, height: 11, color: i === 0 ? '#F4811F' : '#D4D4D8', transform: brPos(i * Math.PI / 2) }}>
           {l}
@@ -1436,9 +1461,10 @@ function FilaInterruptor({ on, titulo, desc, ocupado = false, onClick }: {
 // Fondo de la vista normal: el cielo de día de Minecraft (de serie), un color, una
 // imagen o ninguno («Sin fondo»: la foto sale en PNG transparente, solo con la build).
 type FondoModo = 'cielo' | 'color' | 'imagen' | 'ninguno'
-const FONDOS: { v: FondoModo; label: string }[] = [
-  { v: 'cielo', label: 'Cielo de Minecraft' }, { v: 'color', label: 'Color' },
-  { v: 'imagen', label: 'Imagen' }, { v: 'ninguno', label: 'Sin fondo' },
+// La etiqueta de cada uno está en viewer3dTextos (fondos).
+const FONDOS: { v: FondoModo }[] = [
+  { v: 'cielo' }, { v: 'color' },
+  { v: 'imagen' }, { v: 'ninguno' },
 ]
 
 interface AjustesProps {
@@ -1459,6 +1485,7 @@ interface AjustesProps {
 
 function AjustesVista({ teclado, exhibicion, photoBusy, onFoto, fondo, onFondo, bgColor, onColor, onColorSerie, bgImage, onElegirImagen, onQuitarImagen,
   suelo, onSuelo, rt, rtCargando, onRt, hojas }: AjustesProps) {
+  const tx = useTx()
   const id = useId()
   // Volver al de serie y quitar la imagen esconden su botón: el foco pasa a su fila.
   const colorRef = useRef<HTMLInputElement>(null)
@@ -1483,20 +1510,20 @@ function AjustesVista({ teclado, exhibicion, photoBusy, onFoto, fondo, onFondo, 
           </svg>
         </span>
         <span className="min-w-0 flex-1">
-          <span className={TITULO_FILA}>{photoBusy ? 'Guardando…' : 'Hacer foto'}</span>
-          <span id={`${id}-foto`} className={DESC_FILA}>{fondo === 'ninguno' ? 'PNG con fondo transparente, solo la build' : exhibicion ? 'JPG con el cielo del atardecer' : fondo === 'cielo' ? 'JPG con el cielo de Minecraft' : conFondo ? 'JPG con el fondo que has puesto' : 'PNG con fondo transparente'}</span>
+          <span className={TITULO_FILA}>{photoBusy ? tx.guardando : tx.hacerFoto}</span>
+          <span id={`${id}-foto`} className={DESC_FILA}>{fondo === 'ninguno' ? tx.fotoPngSoloBuild : exhibicion ? tx.fotoJpgAtardecer : fondo === 'cielo' ? tx.fotoJpgCielo : conFondo ? tx.fotoJpgFondo : tx.fotoPng}</span>
         </span>
         {teclado && <Kbd>P</Kbd>}
       </button>
 
-      <div className={SECCION} aria-hidden="true">Fondo</div>
+      <div className={SECCION} aria-hidden="true">{tx.fondo}</div>
       {/* El cielo tapa el fondo: que no parezca que el color o la imagen no van. */}
-      {exhibicion && <span className={`${DESC_FILA} px-2.5 pb-1`}>En el modo exhibición se ve el cielo del atardecer; tu fondo vuelve al salir.</span>}
-      <div role="group" aria-label="Fondo" className="flex flex-col">
+      {exhibicion && <span className={`${DESC_FILA} px-2.5 pb-1`}>{tx.fondoExhibicion}</span>}
+      <div role="group" aria-label={tx.fondo} className="flex flex-col">
         {/* Cielo, color o imagen. Flechas para cambiar, sin que suban o bajen la capa
             (atajo del visor). Elegir "Imagen" sin ninguna abre el selector. */}
         <div className="px-2.5 py-2">
-          <div role="radiogroup" aria-label="Fondo de la vista normal"
+          <div role="radiogroup" aria-label={tx.fondoVistaNormal}
             className="grid grid-cols-2 gap-px rounded-lg overflow-hidden border border-[#2A2A2E]" style={{ background: '#2A2A2E' }}
             onKeyDown={(e) => {
               const d = e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : 0
@@ -1515,13 +1542,13 @@ function AjustesVista({ teclado, exhibicion, photoBusy, onFoto, fondo, onFondo, 
                   data-fondo={f.v} onClick={() => { if (!on) onFondo(f.v) }}
                   className={`flex items-center justify-center px-1.5 py-1.5 text-[12px] font-medium whitespace-nowrap transition-colors ${FOCO_DENTRO}`}
                   style={on ? { background: '#F4811F', color: '#0d0d0f' } : { background: '#0F0F11', color: '#A1A1AA' }}>
-                  {f.label}
+                  {tx.fondos[f.v]}
                 </button>
               )
             })}
           </div>
-          {fondo === 'cielo' && <span className={`${DESC_FILA} mt-1.5`}>El de día del juego, con su sol y sus nubes.</span>}
-          {fondo === 'ninguno' && <span className={`${DESC_FILA} mt-1.5`}>La foto sale en PNG transparente: solo la build, sin suelo ni cielo.</span>}
+          {fondo === 'cielo' && <span className={`${DESC_FILA} mt-1.5`}>{tx.cieloDesc}</span>}
+          {fondo === 'ninguno' && <span className={`${DESC_FILA} mt-1.5`}>{tx.sinFondoDesc}</span>}
         </div>
 
         {/* En el selector del sistema no hay forma de dar con el color de serie. */}
@@ -1529,16 +1556,16 @@ function AjustesVista({ teclado, exhibicion, photoBusy, onFoto, fondo, onFondo, 
         <div className="flex items-center gap-1.5 pr-1">
           <label className={`${FILA} relative cursor-pointer focus-within:outline focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-[#F4811F]`}>
             <span className="min-w-0 flex-1">
-              <span className={TITULO_FILA}>Color de fondo</span>
-              <span className={`${DESC_FILA} tabular-nums`}>{deSerie ? 'El de serie' : bgColor.toUpperCase()}</span>
+              <span className={TITULO_FILA}>{tx.colorFondo}</span>
+              <span className={`${DESC_FILA} tabular-nums`}>{deSerie ? tx.deSerie : bgColor.toUpperCase()}</span>
             </span>
             <span className="w-7 h-7 shrink-0 rounded-md border border-white/20" style={{ background: bgColor }} aria-hidden="true" />
-            <input ref={colorRef} type="color" value={bgColor} aria-label="Color de fondo"
+            <input ref={colorRef} type="color" value={bgColor} aria-label={tx.colorFondo}
               onChange={(e) => onColor(e.target.value)}
               className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
           </label>
           {!deSerie && (
-            <button type="button" onClick={() => { onColorSerie(); colorRef.current?.focus() }} aria-label="Volver al color de serie" title="Volver al color de serie" className={BOTON_FILA}>
+            <button type="button" onClick={() => { onColorSerie(); colorRef.current?.focus() }} aria-label={tx.volverColorSerie} title={tx.volverColorSerie} className={BOTON_FILA}>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                 <path d="M4 12a8 8 0 1 0 2.3-5.7M4 4v4.5h4.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"/>
               </svg>
@@ -1551,8 +1578,8 @@ function AjustesVista({ teclado, exhibicion, photoBusy, onFoto, fondo, onFondo, 
         <div className="flex items-center gap-1.5 pr-1">
           <button ref={imagenRef} type="button" onClick={onElegirImagen} aria-describedby={`${id}-img`} className={FILA}>
             <span className="min-w-0 flex-1">
-              <span className={TITULO_FILA}>Imagen de fondo</span>
-              <span id={`${id}-img`} className={DESC_FILA}>{bgImage ? 'Puesta. Pulsa para cambiarla' : 'Ninguna. Pulsa para elegir una'}</span>
+              <span className={TITULO_FILA}>{tx.imagenFondo}</span>
+              <span id={`${id}-img`} className={DESC_FILA}>{bgImage ? tx.imagenPuesta : tx.imagenNinguna}</span>
             </span>
             {bgImage ? (
               <span className="w-7 h-7 shrink-0 rounded-md border border-white/20 bg-cover bg-center" style={{ backgroundImage: `url("${bgImage}")` }} aria-hidden="true" />
@@ -1567,7 +1594,7 @@ function AjustesVista({ teclado, exhibicion, photoBusy, onFoto, fondo, onFondo, 
             )}
           </button>
           {bgImage && (
-            <button type="button" onClick={() => { onQuitarImagen(); imagenRef.current?.focus() }} aria-label="Quitar la imagen de fondo" title="Quitar la imagen de fondo" className={BOTON_FILA}>
+            <button type="button" onClick={() => { onQuitarImagen(); imagenRef.current?.focus() }} aria-label={tx.quitarImagen} title={tx.quitarImagen} className={BOTON_FILA}>
               <svg width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2 2l8 8M10 2L2 10" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/></svg>
             </button>
           )}
@@ -1575,18 +1602,18 @@ function AjustesVista({ teclado, exhibicion, photoBusy, onFoto, fondo, onFondo, 
         )}
 
         {/* Cada modo recuerda el suyo: de serie, encendido solo en exhibición. */}
-        <FilaInterruptor on={suelo} onClick={onSuelo} titulo="Suelo"
-          desc={exhibicion ? 'Césped bajo la build, con su sombra' : 'Césped bajo la build'} />
+        <FilaInterruptor on={suelo} onClick={onSuelo} titulo={tx.suelo}
+          desc={exhibicion ? tx.sueloSombra : tx.sueloDesc} />
       </div>
 
-      <div className={SECCION} aria-hidden="true">Texturas</div>
-      <div role="group" aria-label="Texturas" className="flex flex-col">
+      <div className={SECCION} aria-hidden="true">{tx.texturas}</div>
+      <div role="group" aria-label={tx.texturas} className="flex flex-col">
         <FilaInterruptor on={rt} ocupado={rtCargando} onClick={onRt} titulo="Redstone Tweaks"
-          desc={rtCargando ? 'Cargando las texturas…' : 'Texturas de RexxStone: la redstone se lee mejor'} />
+          desc={rtCargando ? tx.cargandoTexturas : tx.rtDesc} />
 
         {hojas && (
           <div className="px-2.5 py-2">
-            <span id={`${id}-hojas`} className={TITULO_FILA}>Hojas</span>
+            <span id={`${id}-hojas`} className={TITULO_FILA}>{tx.hojas}</span>
             {/* Como "Gráficos: Detallados / Rápidos" del juego. Flechas para cambiar,
                 sin que suban o bajen la capa (atajo del visor). */}
             <div role="radiogroup" aria-labelledby={`${id}-hojas`} aria-describedby={`${id}-hojas-nota`}
@@ -1614,17 +1641,17 @@ function AjustesVista({ teclado, exhibicion, photoBusy, onFoto, fondo, onFondo, 
                         <path d="M8 11V8a4 4 0 0 1 8 0v3" stroke="currentColor" strokeWidth="2"/>
                       </svg>
                     )}
-                    {r ? 'Rápidas' : 'Detalladas'}
+                    {r ? tx.rapidas : tx.detalladas}
                   </button>
                 )
               })}
             </div>
             <span id={`${id}-hojas-nota`} className={`${DESC_FILA} mt-1.5`}>
               {bloqueadas
-                ? 'Esta build tiene demasiadas hojas para verlas detalladas: no cabría entera.'
+                ? tx.hojasBloqueadas
                 : hojas.rapidas
-                  ? 'Opacas: más ligeras en builds grandes.'
-                  : 'Con huecos, como en el juego: más pesadas en builds grandes.'}
+                  ? tx.hojasRapidas
+                  : tx.hojasDetalladas}
             </span>
           </div>
         )}
@@ -1647,6 +1674,9 @@ interface Viewer3DProps {
   embedded?: boolean
   // Lite Viewer: soltar otro archivo sobre el visor ya cargado lo abre en su lugar.
   onArchivo?: (file: File) => void
+  // Idioma de los textos (ver viewer3dTextos). De serie, español: el Lite Viewer no
+  // lo pasa. MineLite pasa el de la página (LitematicViewer).
+  idioma?: IdiomaVisor
 }
 
 // Color de fondo de serie del visor. Sirve además para saber si el usuario ha
@@ -1706,7 +1736,8 @@ type DocFs = Document & { webkitFullscreenElement?: Element | null; webkitExitFu
 type ElFs = HTMLElement & { webkitRequestFullscreen?: () => void }
 const fsElement = () => document.fullscreenElement ?? (document as DocFs).webkitFullscreenElement ?? null
 
-export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo }: Viewer3DProps) {
+export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo, idioma = 'es' }: Viewer3DProps) {
+  const tx = TEXTOS_VISOR[idioma] ?? TEXTOS_VISOR.es
   const fullscreen = !!onClose && !embedded
   // Demasiado grande para dibujarla: no hay visor 3D, pero sí lista de materiales.
   const grande = isTooLargeToRender(cargado.model)
@@ -2498,13 +2529,13 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
       case 'capas':
         return (
           <button type="button" onClick={toggleCapas} aria-pressed={capaModo}
-            title={capaModo ? 'Salir de capa a capa (C)' : 'Capa a capa: una capa entera, la de debajo en fantasma y lo de arriba oculto (C)'}
+            title={capaModo ? `${tx.salirCapas} (C)` : `${tx.capaACapaDesc} (C)`}
             className={`${base} ${tam}`} style={capaModo ? ON : OFF}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M12 3 3 7.5l9 4.5 9-4.5L12 3Z" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"/>
               <path d="M3 12l9 4.5 9-4.5M3 16.5 12 21l9-4.5" stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"/>
             </svg>
-            Capa a capa
+            {tx.capaACapa}
           </button>
         )
       case 'ctx':
@@ -2512,68 +2543,68 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
         // En el menú, con el nombre entero en dos filas (en táctil no sale el title y
         // Arriba y Abajo serían dos "A"); en la barra, Ar y Ab.
         if (viewMode === 'orto') return (
-          <div role="group" aria-label="Vistas planas"
+          <div role="group" aria-label={tx.vistasPlanas}
             className={`${menu ? 'grid grid-cols-3' : 'flex'} rounded-lg overflow-hidden border border-[#2A2A2E]`} style={{ background: '#161618' }}>
             {ORTO_SEQ.map((v, i) => (
               <button key={v} type="button" onClick={() => { setOrtoIdx(i); viewerRef.current?.setView(v); alaCapa() }}
-                aria-pressed={ortoIdx === i} aria-label={ORTO_ARIA[v]} title={ORTO_ARIA[v]}
+                aria-pressed={ortoIdx === i} aria-label={tx.ortoAria[v]} title={tx.ortoAria[v]}
                 className={`flex-1 min-w-[26px] px-2 py-1.5 text-[12px] font-medium transition-colors ${menu ? `${i % 3 ? 'border-l' : ''} ${i >= 3 ? 'border-t' : ''} border-[#2A2A2E]` : i > 0 ? 'border-l border-[#2A2A2E]' : ''} ${FOCO_DENTRO}`}
                 style={ortoIdx === i ? { background: '#F4811F', color: '#0d0d0f' } : { color: '#A1A1AA' }}>
-                {menu ? ORTO_NAME[v] : v === 'top' ? 'Ar' : v === 'bottom' ? 'Ab' : ORTO_NAME[v].slice(0, 1)}
+                {menu ? tx.ortoNombre[v] : tx.ortoCorto[v]}
               </button>
             ))}
           </div>
         )
         if (viewMode === 'iso') return (
-          <button type="button" onClick={() => viewerRef.current?.rotate90()} title="Girar la vista 90°" aria-label="Girar la vista 90°"
+          <button type="button" onClick={() => viewerRef.current?.rotate90()} title={tx.girar90Titulo} aria-label={tx.girar90Titulo}
             className={`${base} ${icono}`} style={OFF}>
             <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
               <path d="M2 7a5 5 0 0 1 9-3M12 1v3H9" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"/>
             </svg>
-            {menu && 'Girar 90°'}
+            {menu && tx.girar90}
           </button>
         )
         return (
-          <button type="button" onClick={reajustar} title="Volver a encuadrar la build (R)"
+          <button type="button" onClick={reajustar} title={tx.reencuadrar}
             className={`${base} ${tam}`} style={OFF}>
-            Reajustar
+            {tx.reajustar}
           </button>
         )
       case 'vuelo':
         return (
           <button type="button" onClick={toggleVuelo} aria-pressed={flyHelp}
-            title={flyHelp ? 'Quitar el vuelo' : 'Volar con WASD: las teclas te mueven y el ratón mira (izquierdo) y gira (derecho)'}
+            title={flyHelp ? tx.quitarVuelo : tx.vueloTitulo}
             className={`${base} ${tam}`} style={flyHelp ? ON : OFF}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <rect x="2.5" y="6.5" width="19" height="11" rx="2" stroke="currentColor" strokeWidth="1.6"/>
               <path d="M6 10h.01M9 10h.01M12 10h.01M15 10h.01M18 10h.01M8 13.5h8" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"/>
             </svg>
-            Vuelo WASD
+            {tx.vueloWasd}
           </button>
         )
       case 'exhib': {
         const exhib = (
           <button type="button" onClick={toggleShowcase} aria-pressed={showcase}
-            title="Modo exhibición: la build al atardecer, con sombras largas, luces y agua que refleja el cielo. El play de al lado la hace girar"
+            title={tx.exhibicionTitulo}
             className={`${base} ${tam}`} style={showcase ? ON : OFF}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M12 3l1.9 4.7L19 9.5l-4.1 2.7L16 17l-4-2.6L8 17l1.1-4.8L5 9.5l5.1-1.8L12 3z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"/>
             </svg>
-            Modo exhibición
+            {tx.exhibicion}
           </button>
         )
         if (!showcase) return exhib
         // El giro solo tiene sentido en el modo exhibición.
         const pausa = (
-          <button type="button" onClick={toggleScRotation} aria-label={scPaused ? 'Hacer girar la build' : 'Pausar el giro'}
-            title={scPaused ? 'Hacer girar la build' : 'Pausar el giro'}
+          <button type="button" onClick={toggleScRotation} aria-label={scPaused ? tx.hacerGirar : tx.pausarGiro}
+            title={scPaused ? tx.hacerGirar : tx.pausarGiro}
             className={`${base} ${icono}`} style={{ ...OFF, color: '#F5F5F0' }}>
             {scPaused ? (
               <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><path d="M3 2l9 5-9 5V2z"/></svg>
             ) : (
               <svg width="14" height="14" viewBox="0 0 14 14" fill="currentColor" aria-hidden="true"><rect x="3" y="2" width="3" height="10" rx="1"/><rect x="8" y="2" width="3" height="10" rx="1"/></svg>
             )}
-            {menu && (scPaused ? 'Hacer girar la build' : 'Pausar el giro')}
+            {menu && (scPaused ? tx.hacerGirar : tx.pausarGiro)}
           </button>
         )
         return menu ? <>{exhib}{pausa}</> : <div className="flex items-center" style={{ gap: GAP }}>{exhib}{pausa}</div>
@@ -2581,13 +2612,13 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
       case 'ayuda':
         return (
           <button type="button" onClick={() => ayuda ? cerrarAyuda() : setAyuda(true)} aria-pressed={ayuda}
-            aria-label="Ayuda y atajos" title="Ayuda y atajos (?)"
+            aria-label={tx.ayudaAtajos} title={`${tx.ayudaAtajos} (?)`}
             className={`${base} ${icono}`} style={ayuda ? ON : OFF}>
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.6"/>
               <path d="M9.5 9.5a2.5 2.5 0 0 1 4.9.6c0 1.7-2.4 2.2-2.4 3.6M12 17h.01" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"/>
             </svg>
-            {menu && 'Ayuda y atajos'}
+            {menu && tx.ayudaAtajos}
           </button>
         )
     }
@@ -2599,6 +2630,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
     // touch-action: none fuera de la ficha: un pellizco sobre un panel ampliaba la
     // página entera en vez de nada. Las listas con scroll siguen deslizando (son
     // ellas las que hacen el scroll). En la ficha no: la página tiene que bajar.
+    <TextosCtx.Provider value={tx}>
     <div ref={containerRef} className={contenedor} style={{ background: bgColor, touchAction: embedded ? undefined : 'none' }}
       onContextMenu={(e) => e.preventDefault()}   // sin menú contextual del navegador en el visor
       onPointerLeave={(e) => { if (embedded && e.pointerType === 'mouse') setInteractivo(false) }}
@@ -2629,9 +2661,9 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
               <path d="M12 2 2 7v10l10 5 10-5V7L12 2Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"/>
               <path d="M2 7l10 5 10-5M12 12v10" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"/>
             </svg>
-            <p className="text-[#F5F5F0] font-semibold text-sm">Build demasiado grande para previsualizar en 3D</p>
+            <p className="text-[#F5F5F0] font-semibold text-sm">{tx.grandeTitulo}</p>
             <p className="text-xs text-[#A1A1AA]">
-              {cargado.model.totalBlocks.toLocaleString('es-ES')} bloques. Su lista de materiales sí se puede ver.
+              {tx.grandeTexto(cargado.model.totalBlocks.toLocaleString(tx.locale))}
             </p>
           </div>
         ) : null
@@ -2652,7 +2684,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
           {!construida && (
             <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 pointer-events-none" role="status">
               <div className="w-8 h-8 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin" aria-hidden="true" />
-              <span className="text-xs text-[#A1A1AA]">Construyendo modelo…</span>
+              <span className="text-xs text-[#A1A1AA]">{tx.construyendo}</span>
             </div>
           )}
 
@@ -2668,8 +2700,8 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
                        maxWidth: embedded ? 'min(420px, calc(100% - 140px))' : 'min(420px, calc(100% - 170px))',
                        background: 'rgba(22,22,24,.94)', border: '1px solid #5A2E2E' }}>
               {embedded
-                ? <>Build demasiado grande: faltan caras.<span className="hidden sm:inline"> En el visor ampliado, los cortes la enseñan por partes.</span></>
-                : 'La build es demasiado grande para dibujarla entera y faltan caras. Con los cortes puedes ver cada parte entera.'}
+                ? <>{tx.truncadaCorta}<span className="hidden sm:inline">{tx.truncadaCortaMas}</span></>
+                : tx.truncada}
             </div>
           )}
 
@@ -2693,11 +2725,11 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
                       <path d="M4 7.2 12 11.6l8-4.4M12 11.6v9.6" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"/>
                     </svg>
                   </span>
-                  <span className="[@media(hover:none)]:hidden">Haz clic para explorar en 3D</span>
-                  <span className="hidden [@media(hover:none)]:inline">Toca para explorar en 3D</span>
+                  <span className="[@media(hover:none)]:hidden">{tx.clicExplorar}</span>
+                  <span className="hidden [@media(hover:none)]:inline">{tx.tocaExplorar}</span>
                 </span>
               )}
-              {!construida && <span className="sr-only">Explorar la build en 3D</span>}
+              {!construida && <span className="sr-only">{tx.explorar3d}</span>}
             </button>
           )}
         </>
@@ -2719,13 +2751,13 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
 
         {/* Vistas (atajos 1, 2 y 3) */}
         {!grande && (
-          <div ref={vistasRef} role="group" aria-label="Vista" className="flex shrink-0 rounded-xl overflow-hidden border border-[#2A2A2E]" style={{ background: '#161618' }}>
+          <div ref={vistasRef} role="group" aria-label={tx.vista} className="flex shrink-0 rounded-xl overflow-hidden border border-[#2A2A2E]" style={{ background: '#161618' }}>
             {(['free','iso','orto'] as ViewMode[]).map((m, i) => (
               <button key={m} type="button" onClick={() => clickView(m)} aria-pressed={viewMode === m}
-                title={m === 'free' ? 'Vista libre (1)' : m === 'iso' ? 'Vista isométrica (2)' : 'Vistas planas: desde arriba, norte, este, sur, oeste y abajo (3)'}
+                title={m === 'free' ? tx.vistaLibreTitulo : m === 'iso' ? tx.vistaIsoTitulo : tx.vistaOrtoTitulo}
                 className={`px-3 py-1.5 text-[13px] font-medium transition-colors whitespace-nowrap ${i > 0 ? 'border-l border-[#2A2A2E]' : ''} ${FOCO_DENTRO}`}
                 style={viewMode === m ? { background: '#F4811F', color: '#0d0d0f' } : { color: '#A1A1AA' }}>
-                {m === 'free' ? 'Libre' : m === 'iso' ? 'Iso' : viewMode === 'orto' ? ORTO_NAME[ORTO_SEQ[ortoIdx]] : 'Orto'}
+                {m === 'free' ? tx.libre : m === 'iso' ? tx.iso : viewMode === 'orto' ? tx.ortoNombre[ORTO_SEQ[ortoIdx]] : tx.orto}
               </button>
             ))}
           </div>
@@ -2736,7 +2768,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
         {enMenu.length > 0 && (
           <div className="relative shrink-0">
             <button ref={masRef} type="button" onClick={() => setMoreOpen(v => !v)}
-              aria-label="Más opciones" title="Más opciones" aria-expanded={moreOpen} aria-controls="visor-mas-opciones"
+              aria-label={tx.masOpciones} title={tx.masOpciones} aria-expanded={moreOpen} aria-controls="visor-mas-opciones"
               className={`flex items-center justify-center w-8 h-8 rounded-lg border transition-colors ${FOCO}`}
               style={moreOpen ? ON : OFF}>
               <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -2760,7 +2792,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
           {!grande && (
             <button ref={ajBtnRef} type="button" onClick={() => setAjustesOpen((v) => !v)}
               aria-expanded={ajustesOpen} aria-controls="visor-ajustes" aria-haspopup="dialog"
-              aria-label={ancha ? undefined : 'Ajustes de vista'} title={ancha ? undefined : 'Ajustes de vista'}
+              aria-label={ancha ? undefined : tx.ajustesVista} title={ancha ? undefined : tx.ajustesVista}
               className={`flex items-center justify-center gap-2 rounded-lg border text-[13px] font-medium whitespace-nowrap transition-colors hover:border-[#3A3A3F] ${ancha ? 'px-3 py-1.5' : 'w-8 h-8'} ${FOCO}`}
               style={ajustesOpen ? ON : OFF}>
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -2769,7 +2801,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
                 <circle cx="9" cy="12" r="2" stroke="currentColor" strokeWidth="1.7"/>
                 <circle cx="9" cy="17" r="2" stroke="currentColor" strokeWidth="1.7"/>
               </svg>
-              {ancha && 'Ajustes de vista'}
+              {ancha && tx.ajustesVista}
             </button>
           )}
           {/* Por encima de los paneles (va dentro de la barra, z-30) y justo detrás de su
@@ -2777,7 +2809,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
               color del sistema o el de archivos pueden seguir abiertos. Se coloca
               respecto a la barra (ver ajPos). */}
           {!grande && (
-            <div ref={ajustesRef} id="visor-ajustes" role="dialog" aria-label="Ajustes de vista"
+            <div ref={ajustesRef} id="visor-ajustes" role="dialog" aria-label={tx.ajustesVista}
               className={ajustesOpen ? 'absolute z-40 flex flex-col p-1.5 rounded-xl border border-[#2A2A2E] bg-[#161618] shadow-[0_12px_40px_rgba(0,0,0,.6)]' : 'hidden'}
               style={{ top: ajPos?.top ?? '100%', right: ajPos?.right ?? PADX, width: ajPos?.width ?? 300, maxHeight: ajPos?.maxH,
                        overflowY: 'auto', overscrollBehavior: 'contain', scrollbarWidth: 'thin', scrollbarColor: '#2a2a2e transparent' }}
@@ -2802,8 +2834,8 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
               API (iPhone) no se enseña: la simulada sería lo mismo que ya se ve. */}
           {(fsApi || !fullscreen) && (
             <button type="button" onClick={toggleFullscreen} aria-pressed={isFs || fsSim}
-              aria-label={isFs || fsSim ? 'Salir de pantalla completa' : 'Pantalla completa'}
-              title={isFs || fsSim ? 'Salir de pantalla completa' : 'Pantalla completa'}
+              aria-label={isFs || fsSim ? tx.salirPantallaCompleta : tx.pantallaCompleta}
+              title={isFs || fsSim ? tx.salirPantallaCompleta : tx.pantallaCompleta}
               className={`flex items-center justify-center w-8 h-8 rounded-lg border border-[#2A2A2E] text-[#A1A1AA] hover:text-[#F5F5F0] hover:border-[#3A3A3F] transition-colors ${FOCO}`}
               style={{ background: '#161618' }}>
               {isFs || fsSim ? (
@@ -2820,13 +2852,13 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
 
           {/* Cerrar — solo en el visor ampliado de la ficha */}
           {onClose && (
-            <button type="button" onClick={onClose} aria-label="Cerrar el visor ampliado" title="Cerrar el visor ampliado (Esc)"
+            <button type="button" onClick={onClose} aria-label={tx.cerrarAmpliado} title={`${tx.cerrarAmpliado} (Esc)`}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#2A2A2E] text-[#A1A1AA] hover:text-[#F5F5F0] hover:border-[#3A3A3F] text-sm transition-colors ${FOCO}`}
               style={{ background: '#161618' }}>
               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
                 <path d="M2 2l8 8M10 2L2 10" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"/>
               </svg>
-              {ancha && <span>Cerrar</span>}
+              {ancha && <span>{tx.cerrar}</span>}
             </button>
           )}
         </div>
@@ -2901,10 +2933,10 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
           {conHora && (
             <div className="flex flex-col gap-1 pointer-events-auto" style={{ width: estrechoBar ? 200 : 230, background: 'rgba(13,13,15,.72)', padding: estrechoBar ? '6px 9px' : '8px 10px', borderRadius: 8, backdropFilter: 'blur(4px)' }}>
               <div className="flex items-center justify-between gap-3">
-                <span className="text-[#F5F5F0] font-semibold whitespace-nowrap">Hora del día</span>
-                <span className="tabular-nums text-[#F4811F] whitespace-nowrap">{horaTexto(horaVista)} · {momentoDelDia(horaVista)}</span>
+                <span className="text-[#F5F5F0] font-semibold whitespace-nowrap">{tx.horaDelDia}</span>
+                <span className="tabular-nums text-[#F4811F] whitespace-nowrap">{horaTexto(horaVista)} · {tx.momento(horaVista)}</span>
               </div>
-              <ThumbSlider value={horaVista} min={HORA_MIN} max={HORA_MAX} label="Hora del día" valueText={`${horaTexto(horaVista)}, ${momentoDelDia(horaVista)}`}
+              <ThumbSlider value={horaVista} min={HORA_MIN} max={HORA_MAX} label={tx.horaDelDia} valueText={`${horaTexto(horaVista)}, ${tx.momento(horaVista)}`}
                 onChange={(v) => cambiaHora(v, false)} onCommit={(v) => cambiaHora(v, true)} />
             </div>
           )}
@@ -2912,15 +2944,15 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
             <>
               <div className="flex flex-col gap-1 pointer-events-auto" style={{ width: 230, background: 'rgba(13,13,15,.72)', padding: '8px 10px', borderRadius: 8, backdropFilter: 'blur(4px)' }}>
                 <div className="flex items-center justify-between gap-3">
-                  <span className="text-[#F5F5F0] font-semibold whitespace-nowrap">Velocidad de vuelo</span>
+                  <span className="text-[#F5F5F0] font-semibold whitespace-nowrap">{tx.velocidadVuelo}</span>
                   <span className="tabular-nums text-[#F4811F]">{flySpeed.toFixed(2)}×</span>
                 </div>
-                <ThumbSlider value={flySpeed} min={0.1} max={5} label="Velocidad de vuelo"
+                <ThumbSlider value={flySpeed} min={0.1} max={5} label={tx.velocidadVuelo}
                   onChange={(v) => { setFlySpeed(v); viewerRef.current?.setFlySpeed(v) }} />
               </div>
               {flyHint && <div className="pointer-events-none"
                 style={{ background: 'rgba(13,13,15,.72)', padding: '4px 8px', borderRadius: 8, backdropFilter: 'blur(4px)' }}>
-                <span className="text-[#F5F5F0] font-semibold">WASD</span> moverte · <span className="text-[#F5F5F0] font-semibold">Espacio / Mayús</span> subir y bajar · <span className="text-[#F5F5F0] font-semibold">Izquierdo</span> mirar · <span className="text-[#F5F5F0] font-semibold">Derecho</span> girar
+                <span className="text-[#F5F5F0] font-semibold">WASD</span> {tx.pista.moverte} · <span className="text-[#F5F5F0] font-semibold">{tx.pista.espacioMayus}</span> {tx.pista.subirBajar} · <span className="text-[#F5F5F0] font-semibold">{tx.pista.izquierdo}</span> {tx.pista.mirar} · <span className="text-[#F5F5F0] font-semibold">{tx.pista.derecho}</span> {tx.pista.girar}
               </div>}
             </>
           )}
@@ -2932,7 +2964,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
         <div role="status" className="absolute z-20 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-1.5 rounded-full text-[12px] text-[#F5F5F0] pointer-events-none"
           style={{ top: estrechoBar ? 176 : 64, background: 'rgba(13,13,15,.78)', border: '1px solid #2A2A2E', backdropFilter: 'blur(4px)' }}>
           <span className="w-3 h-3 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin motion-reduce:animate-none" aria-hidden="true" />
-          Preparando exhibición…
+          {tx.preparandoExhibicion}
         </div>
       )}
 
@@ -2946,10 +2978,11 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo 
         <div className="absolute inset-0 z-40 flex items-center justify-center pointer-events-none"
           style={{ background: 'rgba(13,13,15,.6)', border: '2px dashed #F4811F' }}>
           <span className="px-4 py-2 rounded-xl text-sm font-semibold text-[#F5F5F0]" style={{ background: '#161618', border: '1px solid #2A2A2E' }}>
-            Suelta el archivo para abrirlo
+            {tx.sueltaArchivo}
           </span>
         </div>
       )}
     </div>
+    </TextosCtx.Provider>
   )
 }
