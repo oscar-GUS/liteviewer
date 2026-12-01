@@ -4,6 +4,7 @@
 // lee todo el mundo. Lo que no se conoce sale tal cual, con "sí" y "no".
 
 import { baseName } from './blockColors'
+import { PROPS_EN, YES_NO, huecoEn } from './blockPropsEn'
 
 export interface PropRow {
   /** Nombre de la propiedad en español. */
@@ -131,20 +132,25 @@ function side(v: string, base: string): string {
   return v
 }
 
-/** Las propiedades del bloque, traducidas y en el orden en que vienen. */
-export function describeProps(name: string, props?: Record<string, string>): PropRow[] {
+/**
+ * Las propiedades del bloque, traducidas y en el orden en que vienen.
+ * `idioma`: el del visor; en inglés, las tablas de blockPropsEn.ts.
+ */
+export function describeProps(name: string, props?: Record<string, string>, idioma: 'es' | 'en' = 'es'): PropRow[] {
   if (!props) return []
   const base = baseName(name)
+  const en = idioma === 'en'
   const out: PropRow[] = []
   for (const [k, v] of Object.entries(props)) {
-    const t = PROPS[k]
+    const t = en ? PROPS_EN[k] : PROPS[k]
     const raw = `${k}=${v}`
     const bool = v === 'true' || v === 'false' ? v === 'true' : undefined
     // Huecos de la estantería cincelada: slot_0_occupied... (el primero es el 1).
     const hueco = /^slot_(\d+)_occupied$/.exec(k)
-    if (hueco) out.push({ label: `Hueco ${+hueco[1] + 1}`, value: v === 'true' ? 'ocupado' : v === 'false' ? 'vacío' : v, raw, bool })
+    if (hueco && en) out.push({ ...huecoEn(+hueco[1] + 1, v), raw, bool })
+    else if (hueco) out.push({ label: `Hueco ${+hueco[1] + 1}`, value: v === 'true' ? 'ocupado' : v === 'false' ? 'vacío' : v, raw, bool })
     else if (t) out.push({ label: t[0], value: t[1](v, base), raw, bool })
-    else out.push({ label: k.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()), value: SI_NO(v), raw, bool })
+    else out.push({ label: k.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()), value: en ? YES_NO(v) : SI_NO(v), raw, bool })
   }
   return out
 }

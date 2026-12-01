@@ -1024,7 +1024,7 @@ function SelectedBlockPanel({ picked, atlas, db, entityManifest, capaDe, medida,
   onOpenInventory: () => void; onClose: () => void
 }) {
   const tx = useTx()
-  const props = describeProps(picked.name, picked.properties)
+  const props = describeProps(picked.name, picked.properties, tx === TEXTOS_VISOR.en ? 'en' : 'es')
   // Recién salido no recoge el puntero: el segundo toque de un doble toque sobre un
   // bloque que queda donde sale el panel tiene que llegar al lienzo (que acerca la
   // cámara), no al panel ni a su X.
