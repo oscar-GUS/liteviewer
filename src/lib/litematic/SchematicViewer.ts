@@ -66,6 +66,8 @@ const SC_MSAA4_PX = 4_000_000
 const SC_SPEED_SKIP = 20
 const SC_SPEED_N = 40
 const SC_SPEED_MS = 24
+// Más de esto entre dos frames es que no se pedía pintar (la mano quieta), no lentitud.
+const SC_SPEED_GAP_MS = 200
 const SC_IDLE_MS = 30
 const Y_AXIS = new THREE.Vector3(0, 1, 0)
 // Constante de tiempo (s) del suavizado del vuelo WASD: la velocidad se acerca
@@ -356,6 +358,9 @@ export class SchematicViewer {
   private scMoving = false
   // Medida de los primeros frames en la versión alta (ver checkScSpeed).
   private scSpeed: { last: number; n: number; dts: number[] } | null = null
+  // Resolución del composer en exhibición: la de la pantalla (hasta 2) o 1 si ni la
+  // versión ligera llega (segundo escalón de checkScSpeed).
+  private scDpr = 0
   private scIdleTimer: ReturnType<typeof setTimeout> | null = null
   // Entrando en exhibición: se espera a la malla con la luz entera con el aspecto de
   // siempre (si se cambiara antes, los trozos con y sin luz se mezclan y parpadean), y
@@ -1128,7 +1133,10 @@ export class SchematicViewer {
     // Entra quieta: girar es cosa del botón de play (setShowcaseRotation).
     this.controls.autoRotate = false
     this.controls.autoRotateSpeed = 1.1
-    this.scSpeed = null
+    // Se mide desde que entra, no solo con el giro: el 21-dic-2026 el modo
+    // exhibición iba a tirones en un equipo que nunca le dio al play, así que nunca
+    // se midió y se quedó en la versión alta.
+    this.startScSpeed()
     // El bloom se enciende poco a poco, por debajo del fundido.
     this.applyScTone()
     this.bloomRampAt = performance.now()
@@ -1300,7 +1308,7 @@ export class SchematicViewer {
       this.tweenFree(new THREE.Vector3(), this.camPose().dir, Math.max(1, this.perspCam.position.length()))
     }
     this.controls.autoRotate = on
-    if (on && this.sc?.quality === 'alta') this.scSpeed = { last: 0, n: 0, dts: [] }
+    if (on && !this.scSpeed) this.startScSpeed()
     this.scheduleRender()
   }
 
@@ -1564,7 +1572,8 @@ export class SchematicViewer {
     const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: this.showcaseSamples() })
     rt.texture.name = 'Showcase.rt'
     this.composer = new EffectComposer(this.renderer, rt)
-    this.composer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    this.scDpr = this.scDpr || Math.min(window.devicePixelRatio, 2)
+    this.composer.setPixelRatio(this.scDpr)
     this.composer.setSize(w, h)
     this.composer.addPass(new RenderPass(this.scene, this.perspCam))
     // Bloom en HDR: solo pasa lo que de verdad brilla (el sol, lo que da luz, los
@@ -4207,21 +4216,47 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   // La versión alta se elige por el nombre de la GPU (lightQualityHint) y alguna
   // floja se escapa. Se miden los frames del giro (con la malla quieta, sin tocar
   // la cámara ni rehacer la sombra) y, si van lentos, se pasa a la ligera una vez.
+  //
+  // Se mide con cualquier movimiento seguido: el giro o la cámara movida a mano
+  // (arrastrar, volar). Un hueco largo entre frames es que no se pedía pintar, no
+  // que vaya lento: no cuenta. Dos escalones: de la alta a la ligera y, si la
+  // ligera tampoco llega y la pantalla es de alta densidad, a resolución 1.
+  private startScSpeed(): void {
+    const sc = this.sc
+    const dprAlto = (this.scDpr || Math.min(window.devicePixelRatio, 2)) > 1
+    this.scSpeed = sc && (sc.quality === 'alta' || dprAlto) ? { last: 0, n: 0, dts: [] } : null
+  }
+
   private checkScSpeed(): void {
     const m = this.scSpeed
     if (!m) return
     const t = performance.now()
-    const steady = this.controls.autoRotate && this.isLive() && this.meshIdle && !this.gesture && !this.camTween && !this.sc!.shadowDirty
+    const moviendo = this.controls.autoRotate || !!this.gesture?.moved || this._flyVel.lengthSq() > 1e-6
+    const steady = moviendo && this.isLive() && this.meshIdle && !this.camTween && !this.sc!.shadowDirty
     if (!steady) { m.last = 0; return }
-    if (m.last && ++m.n > SC_SPEED_SKIP) m.dts.push(t - m.last)
+    const dt = m.last ? t - m.last : 0
     m.last = t
+    if (!dt || dt > SC_SPEED_GAP_MS) return
+    if (++m.n > SC_SPEED_SKIP) m.dts.push(dt)
     if (m.dts.length < SC_SPEED_N) return
     this.scSpeed = null
     m.dts.sort((a, b) => a - b)
     if (m.dts[m.dts.length >> 1] <= SC_SPEED_MS) return
-    this.sc!.setQuality('ligera', this.renderer)
-    if (this.bloomPass) this.bloomPass.enabled = false
-    this.syncScWaves()
+    if (this.sc!.quality === 'alta') {
+      this.sc!.setQuality('ligera', this.renderer)
+      if (this.bloomPass) this.bloomPass.enabled = false
+      this.syncScWaves()
+      this.startScSpeed()   // y se vuelve a medir, por si la ligera tampoco llega
+      return
+    }
+    if (this.scDpr > 1 && this.composer) {
+      this.scDpr = 1
+      const w = this.canvas.clientWidth || 1, h = this.canvas.clientHeight || 1
+      this.composer.setPixelRatio(1)
+      this.composer.setSize(w, h)
+      this.bloomPass?.setSize(w, h)
+      this.scheduleRender()
+    }
   }
 
   // Un frame del modo exhibición: la sombra del sol si toca y el composer (cielo,
