@@ -41,9 +41,39 @@ const WOODS = new Set(['oak', 'spruce', 'birch', 'jungle', 'acacia', 'dark_oak']
 const slabType = (props: Record<string, string>, dbl: boolean) =>
   dbl ? 'double' : (props.half === 'top' ? 'top' : 'bottom')
 
+// Mods que envuelven un bloque vanilla y lo guardan como "mod:minecraft/bloque"
+// (Diagonal Fences, Diagonal Walls, Easy Magic, Easy Anvils...). Se dibujan como el
+// bloque vanilla; las propiedades de más (north_east...) no casan con nada y no estorban.
+const ENVUELTO_VANILLA = /^[a-z0-9_.-]+:minecraft\/([a-z0-9_]+)$/
+
+// En 1.12 el gris claro se llamaba "silver".
+const color = (c: string | undefined) => (!c ? 'white' : c === 'silver' ? 'light_gray' : c)
+
+const SETAS_GIGANTES = new Set(['red_mushroom_block', 'brown_mushroom_block', 'mushroom_stem'])
+
+// Palanca 1.12: facing = up_x/up_z (en el suelo), down_x/down_z (en el techo) o la pared.
+function palanca(p: Record<string, string>): BlockState {
+  const f = p.facing ?? 'up_z'
+  const powered = p.powered ?? 'false'
+  if (f.startsWith('up_'))   return bs('lever', { face: 'floor',   facing: f === 'up_x' ? 'east' : 'north', powered })
+  if (f.startsWith('down_')) return bs('lever', { face: 'ceiling', facing: f === 'down_x' ? 'east' : 'north', powered })
+  return bs('lever', { face: 'wall', facing: f, powered })
+}
+
 export function normalizeLegacyBlockState(b: BlockState): BlockState {
+  const envuelto = ENVUELTO_VANILLA.exec(b.name)
+  if (envuelto) b = { ...b, name: MC + envuelto[1] }
   const short = b.name.replace(/^minecraft:/, '')
   const p = b.properties ?? {}
+
+  // Sin propiedades, las setas gigantes no casan con ninguna cara del multipart y
+  // no se veían. En vanilla, por defecto, todas sus caras van por fuera (true).
+  if (SETAS_GIGANTES.has(short) && !Object.keys(p).length) {
+    return bs(short, { north: 'true', east: 'true', south: 'true', west: 'true', up: 'true', down: 'true' })
+  }
+  // El bambú sin propiedades tampoco casaba: el tallo va con age=0, sin hojas.
+  if (short === 'bamboo' && !Object.keys(p).length) return bs('bamboo', { age: '0', leaves: 'none', stage: '0' })
+  if (short.startsWith('silver_')) return normalizeLegacyBlockState({ ...b, name: MC + 'light_gray_' + short.slice(7) })
   const facing = p.facing
   const deLado = !!facing && facing !== 'up'
   const v = p.variant
@@ -86,14 +116,17 @@ export function normalizeLegacyBlockState(b: BlockState): BlockState {
       return bs(`${v || 'oak'}_leaves`)
 
     // Coloreados (color en propiedad)
-    case 'wool':                  return bs(`${p.color ?? 'white'}_wool`)
-    case 'carpet':                return bs(`${p.color ?? 'white'}_carpet`)
-    case 'stained_glass':         return bs(`${p.color ?? 'white'}_stained_glass`)
-    case 'stained_hardened_clay': return bs(`${p.color ?? 'white'}_terracotta`)
+    case 'wool':                  return bs(`${color(p.color)}_wool`)
+    case 'carpet':                return bs(`${color(p.color)}_carpet`)
+    case 'stained_glass':         return bs(`${color(p.color)}_stained_glass`)
+    case 'stained_hardened_clay': return bs(`${color(p.color)}_terracotta`)
+    case 'concrete':              return bs(`${color(p.color)}_concrete`)
+    case 'concrete_powder':       return bs(`${color(p.color)}_concrete_powder`)
     case 'stained_glass_pane': {
-      const { color, ...rest } = p
-      return bs(`${color ?? 'white'}_stained_glass_pane`, rest)
+      const { color: c, ...rest } = p
+      return bs(`${color(c)}_stained_glass_pane`, rest)
     }
+    case 'lever': return p.face ? b : palanca(p)
 
     // Flores
     case 'red_flower':    return bs(RED_FLOWER[v] ?? 'poppy')

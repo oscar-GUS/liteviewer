@@ -89,6 +89,47 @@ function matchWhen(when: WhenCond, props: Record<string, string>): boolean {
   return matchProps(when as Record<string, string>, props)
 }
 
+// Valores por defecto de vanilla para las propiedades que más se repiten. Hay
+// exportadores que guardan el bloque SIN las propiedades que valen lo de por
+// defecto (o sin alguna): el 21-dic-2026 una fogata llegó como {lit: 'true'}, sin
+// `facing`. Ninguna variante casaba, resolve() devolvía null y el bloque caía al
+// cubo de respaldo sin textura, o sea, invisible.
+const PROP_POR_DEFECTO: Record<string, string> = {
+  facing: 'north', horizontal_facing: 'north', axis: 'y', half: 'bottom', type: 'bottom',
+  hanging: 'false', waterlogged: 'false', powered: 'false', open: 'false', lit: 'false',
+  attached: 'false', triggered: 'false', enabled: 'true', inverted: 'false', occupied: 'false',
+  part: 'foot', hinge: 'left', face: 'wall', shape: 'straight', age: '0', level: '0',
+  power: '0', rotation: '0', candles: '1', pickles: '1', layers: '1', eggs: '1', bites: '0',
+  signal_fire: 'false', has_book: 'false', in_wall: 'false', attachment: 'floor',
+  orientation: 'north_up', mode: 'compare', distance: '0', delay: '1', locked: 'false',
+}
+
+/**
+ * Variante para un bloque al que le faltan propiedades: entre las que casan con las
+ * propiedades que SÍ trae, la que más se parece a los valores por defecto en las
+ * que faltan. Si ninguna casa ni así, null.
+ */
+function varianteConPorDefecto<T extends { when: Record<string, string> }>(
+  variants: T[], props: Record<string, string>,
+): T | null {
+  let mejor: T | null = null
+  let mejorPuntos = -1
+  for (const va of variants) {
+    let puntos = 0
+    let casa = true
+    for (const k in va.when) {
+      const esperado = String(va.when[k]).split('|')
+      if (props[k] !== undefined) {
+        if (!esperado.includes(props[k])) { casa = false; break }
+      } else if (PROP_POR_DEFECTO[k] !== undefined && esperado.includes(PROP_POR_DEFECTO[k])) {
+        puntos++
+      }
+    }
+    if (casa && puntos > mejorPuntos) { mejor = va; mejorPuntos = puntos }
+  }
+  return mejor
+}
+
 export class ModelDB {
   private data: ModelsData
   private constructor(data: ModelsData) { this.data = data }
@@ -116,7 +157,7 @@ export class ModelDB {
 
     if (def.variants) {
       // primera variante cuyas props casan (las claves vacías {} casan siempre)
-      const v = def.variants.find((va) => matchProps(va.when, props))
+      const v = def.variants.find((va) => matchProps(va.when, props)) ?? varianteConPorDefecto(def.variants, props)
       if (!v) return null
       for (const a of v.apply) out.push({ model: this.data.models[a.model], x: a.x, y: a.y, uvlock: a.uvlock })
     } else if (def.multipart) {
