@@ -1,7 +1,7 @@
 // Límite de tamaño para las miniaturas y para convertir desde y a Bedrock.
 //
-// El visor no lo usa: lee en streaming y dibuja por trozos con un tope de memoria
-// (SchematicViewer, planes LOD_*). Las miniaturas pintan la malla exacta entera al
+// El visor no lo usa: lee en streaming y las builds gigantes van en ~9 bytes por quad
+// (quadPack.ts). Las miniaturas pintan la malla exacta entera al
 // doble de su tamaño, y las de Bedrock trabajan con un array por celda: por encima de
 // este umbral se quedarían sin memoria.
 

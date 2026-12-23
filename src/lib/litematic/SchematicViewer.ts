@@ -17,7 +17,7 @@ import { SchematicModel, BlockState, isAir } from './types'
 import { baseName } from './blockColors'
 import { getFaceInfo, GRASS } from './blockTextures'
 import { SliceRange, PACK_STEPS, LeavesMode, MeshOptions, LK_NOSHADE, movesInShowcase } from './buildMesh'
-import { ChunkMesher, ChunkOut, MeshBuffers, MesherIn, MesherOut, CHUNK_XZ, CHUNK_Y, capLayers, meshBytes, ownerOf } from './chunkMesher'
+import { ChunkMesher, ChunkOut, MeshBuffers, MesherIn, MesherOut, CHUNK_XZ, CHUNK_Y, capLayers, meshBytes } from './chunkMesher'
 import { Atlas, AtlasData, strideOf } from './atlas'
 import { ModelDB, ModelsData } from './models'
 import { EntityAtlas, EntityManifest, makeEntityAtlas, buildMinecart, buildArmorStand, buildBoat, buildMob, MobModels } from './blockEntities'
@@ -27,8 +27,7 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
-import { AtlasPixels } from './lod'
-import { ChunkDraw, RawGeo } from './chunkDraw'
+import { ChunkDraw, RawGeo, pullable } from './chunkDraw'
 import { Showcase, ScQuality, lightQualityHint, HORA_MIN, HORA_MAX } from './showcase'
 import { VanillaSky, HORA_NORMAL, luzDeDia } from './vanillaSky'
 import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js'
@@ -120,18 +119,7 @@ const SKY_CLOUD_H = 160
 
 // Trozo de malla en pantalla: celdas (enteras), una malla por capa y dónde empieza
 // cada capa en Y de cada búfer (ver RegionMesh.layers).
-// Con versiones simplificadas (lod.ts) hay una malla por nivel, y solo se ve la `cur`.
-interface ChunkLevel { meshes: (THREE.Mesh | null)[]; layers: Uint32Array; bytes: number }
-interface ChunkRec {
-  box: number[]
-  h: number
-  lv: (ChunkLevel | null)[]
-  cur: number
-  /** Quads de cada nivel, esté o no. Vacío sin versiones simplificadas. */
-  quads: number[]
-  /** Nivel que le toca (ver pickLevels). */
-  want: number
-}
+interface ChunkRec { box: number[]; h: number; meshes: (THREE.Mesh | null)[]; layers: Uint32Array }
 // Al abrir, la primera malla espera al manifiesto de entidades como mucho esto.
 // Sin él los cofres y shulkers salen con el modelo de relleno y había que mallar
 // otra vez en cuanto llegaba (dos builds completas en cada apertura).
@@ -176,22 +164,16 @@ function reducedMotion(): boolean {
   return typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
-// Detalle por distancia de las builds gigantes (lod.ts). Una build que cabe en `exact`
-// quads sale entera y exacta, como siempre. En una que no, cada trozo va con el nivel
-// más tosco cuyas celdas no pasen de `px` píxeles en pantalla, y si lo elegido suma más
-// de `cap` quads (64 bytes cada uno en la GPU) se sube `px` hasta que quepa.
-interface LodPlan { exact: number; cap: number; px: number }
-const LOD_FUERTE: LodPlan = { exact: 10_000_000, cap: 14_000_000, px: 1 }
-const LOD_FLOJA: LodPlan = { exact: 5_000_000, cap: 2_300_000, px: 1.5 }
-const LOD_MOVIL: LodPlan = { exact: 3_000_000, cap: 2_000_000, px: 1.5 }
-// Un bloque da como mucho unos 6 quads: con menos bloques que esto cabe seguro.
-const LOD_QUADS_PER_BLOCK = 6
-// Cada cuánto se mira como mucho qué nivel toca a cada trozo, y cuántos se piden de una vez.
-const LOD_MS = 120, LOD_WANTS = 48
+// Desde cuántos quads una build es gigante para este equipo: la mallan varios workers, sus
+// trozos van en QuadBuffers y los dibuja ChunkDraw. Sale lo mismo; por debajo no compensa.
+const GIGANTE_FUERTE = 10_000_000, GIGANTE_FLOJA = 5_000_000, GIGANTE_MOVIL = 3_000_000
+// Un bloque da como mucho unos 6 quads: con menos bloques que esto no llega seguro.
+const QUADS_PER_BLOCK = 6
 
 // Tope de quads por capa de malla en el visor. Space Valkyria, el schematic más grande
 // que se ha probado (11,4 M de bloques), son 29,7 M entre las cuatro.
-const MAX_QUADS_VIEWER = 64_000_000
+// Las gigantes, que gastan ~9 bytes por quad, llegan al doble si el equipo es fuerte.
+const MAX_QUADS_VIEWER = 64_000_000, MAX_QUADS_GIGANTE = 128_000_000
 
 // Tras subir un búfer: fuera la copia de JS.
 function dropArray(this: unknown): void { (this as { array: ArrayLike<number> }).array = NO_DATA }
@@ -216,22 +198,11 @@ export class SchematicViewer {
   // Índices de las mallas compactas: 0,1,2,0,2,3 para cada quad, iguales en todas, así
   // que solo hay un búfer por tamaño (en vez de 24 bytes por quad en cada malla).
   private quadIdx = new Map<number, THREE.BufferAttribute>()
-  // Detalle por distancia (null: la build entra entera seguro).
-  private lod: LodPlan | null = null
-  private lodPlan: LodPlan | null = null   // el de este equipo
-  private lodPx = 0                        // el `px` que sale con el tope
-  private lodAt = 0
-  private lodDirty = false
   // Dibujo directo de los trozos de una build gigante (null: mallas de three).
   private direct: ChunkDraw | null = null
-  private lodTodo = 0                      // trozos que faltan por mallar
-  private lodTimer: ReturnType<typeof setTimeout> | null = null
-  private lodTotal = 0                     // los que había al empezar la build
+  private giantFrom = 0                    // GIGANTE_* de este equipo
+  private todoTotal = 0                    // trozos que había por mallar al empezar la build
   private progressPct = 100
-  private lodCam = ''
-  private lodSent = ''
-  private atlasPx = new WeakMap<THREE.Texture, AtlasPixels | null>()
-  private sentPx: [THREE.Texture | null, THREE.Texture | null] = [null, null]
   private chunks = new Map<number, ChunkRec>()
   private capMeshes: (THREE.Mesh | null)[] = [null, null, null, null, null]
 
@@ -673,7 +644,6 @@ export class SchematicViewer {
     this.dispSeq = this.sliceSeq
     this.truncated = false
     this.shownFirst = false
-    this.lodPx = 0
     this.findEndPortals(model)
     this.scMoving = model.palette.some((bs) => !!bs && movesInShowcase(bs))
     this.updateClip()
@@ -741,8 +711,6 @@ export class SchematicViewer {
           if (this.model?.minecarts?.length || this.model?.armorStands?.length || this.model?.boats?.length || this.model?.mobs?.length) this.buildMinecarts()
           this.scheduleRender()
           this.markEntityReady('tex')
-          // Los colores medios de cofres y cabezas salen de esta textura.
-          if (this.lod && this.sentPx[1] !== this.entityMat.map) this.rebuildMesh()
         },
         undefined,
         () => this.markEntityReady('tex'), // si falla la textura, no colgamos la captura
@@ -1352,11 +1320,12 @@ export class SchematicViewer {
   // El vaivén de hojas y plantas, solo si la build no es enorme.
   private syncScWaves(): void {
     this.sc?.setWaves(this.vertexCount <= SC_WAVES_MAX_VERTS)
+    if (this.direct) this.direct.waves = !!this.sc?.waving
   }
 
   // Todas las mallas de bloques: las de los trozos y las de la tapa del corte.
   private forEachMesh(fn: (m: THREE.Mesh, kind: number) => void): void {
-    for (const rec of this.chunks.values()) for (const l of rec.lv) if (l) for (let k = 0; k < KINDS; k++) { const m = l.meshes[k]; if (m) fn(m, k) }
+    for (const rec of this.chunks.values()) for (let k = 0; k < KINDS; k++) { const m = rec.meshes[k]; if (m) fn(m, k) }
     this.capMeshes.forEach((m, k) => { if (m) fn(m, k === CAP_TRANS_LO ? KIND_TRANS : k) })
   }
 
@@ -1625,6 +1594,7 @@ export class SchematicViewer {
     // polygonOffset: lo que da luz va un pelín por delante, contra el z-fighting de
     // los bloques planos coplanares (los líquenes luminosos parpadeaban).
     this.scEmit = sc.material('emit', { vertexColors: true, alphaTest: 0.5, clippingPlanes: cp, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }, this.hlPatch)
+    for (const m of [this.scOpaque, this.scTrans, this.scEntity, this.scEmit]) this.syncPull(pullable(m))
     this.syncLitMaps()
   }
 
@@ -2167,6 +2137,7 @@ export class SchematicViewer {
     mat.onBeforeCompile = (sh) => { this.hlPatch(sh); this.lvPatch(sh) }
     mat.customProgramCacheKey = () => 'lv-resaltar-noche'
     this.lvDefaults(mat)
+    pullable(mat)
   }
 
   // Sin el atributo `lit` (malla sin luz, marcos, vagonetas...): luz de cielo plena,
@@ -2861,9 +2832,10 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const seen = new Set<unknown>()
     let n = 0
     for (const a of this.quadIdx.values()) n += a.array.byteLength
+    if (this.direct) n += this.direct.bytes
     this.forEachMesh((m) => {
       const g = m.geometry
-      if (seen.has(g.attributes.position)) return
+      if (g.userData.raw || seen.has(g.attributes.position)) return
       seen.add(g.attributes.position)
       n += g.userData.bytes as number
     })
@@ -2893,7 +2865,6 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     cancelAnimationFrame(this.rafId)
     this.clearSliceTimer()
     if (this.deferredBuild) { clearTimeout(this.deferredBuild); this.deferredBuild = null }
-    if (this.lodTimer) clearTimeout(this.lodTimer)
     this.io?.disconnect()
     document.removeEventListener('visibilitychange', this.onVisibility)
     this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored)
@@ -3408,7 +3379,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       if (i >= this.share) return
       const p = this.parts[i]
       if (o.type === 'chunks') {
-        p.todo = o.todo ?? 0
+        p.todo = o.todo
         o.todo = this.parts.reduce((a, x) => a + x.todo, 0)
       } else {
         Object.assign(p, { gen: o.gen, seq: o.seq, truncated: o.truncated, fit: o.fancyLeavesFit, todo: 0 })
@@ -3424,9 +3395,9 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   // con menos memoria o núcleos, menos.
   private setShare(m: SchematicModel): void {
     let n = 1
-    if (this.worker && this.planLod(m)) {
+    if (this.worker && this.isGiant(m)) {
       const nav = navigator as Navigator & { deviceMemory?: number }
-      n = Math.max(1, Math.min(this.lodPlan === LOD_MOVIL || (nav.deviceMemory ?? 8) < 8 ? 2 : 4, Math.floor((nav.hardwareConcurrency || 2) / 2)))
+      n = Math.max(1, Math.min(this.giantFrom === GIGANTE_MOVIL || (nav.deviceMemory ?? 8) < 8 ? 2 : 4, Math.floor((nav.hardwareConcurrency || 2) / 2)))
     }
     this.outbox = []
     try {
@@ -3436,7 +3407,6 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
         this.extra.push(w)
         // El nuevo no tiene los recursos: van otra vez para todos.
         this.sentAtlas = this.sentDb = this.sentManifest = undefined
-        this.sentPx = [null, null]
       }
     } catch { n = this.extra.length + 1 }
     for (const w of this.extra.splice(n - 1)) w.terminate()
@@ -3457,14 +3427,10 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (this.disposed) return
     if (this.worker && this.share > 1) {
       const idle = !this.outbox.length
-      const nx = Math.ceil((this.model?.width ?? 1) / CHUNK_XZ), nz = Math.ceil((this.model?.length ?? 1) / CHUNK_XZ)
       ;[this.worker, ...this.extra].forEach((w, i) => {
         let x = m
         if (m.type === 'model') x = { ...m, share: [i, this.share] }
-        else if (m.type === 'want') {
-          const mine = m.ids.map((id) => ownerOf(id, nx, nz, this.share) === i)
-          x = { ...m, ids: m.ids.filter((_, k) => mine[k]), levels: m.levels.filter((_, k) => mine[k]) }
-        } else if (m.type === 'build' && m.opts?.lod) x = { ...m, opts: { ...m.opts, lod: { ...m.opts.lod, exact: m.opts.lod.exact / this.share } } }
+        else if (m.type === 'build') x = { ...m, opts: { ...m.opts, maxQuads: Math.ceil((m.opts?.maxQuads ?? MAX_QUADS_VIEWER) / this.share) } }
         this.outbox.push([w, x])
       })
       if (idle) this.flushOutbox()
@@ -3487,13 +3453,11 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (this.disposed || o.gen < this.modelGen) return
     if (o.type === 'chunks') {
       this._leavesFast = o.fastLeaves
-      this.lodTodo = o.todo ?? 0
-      if (o.todo !== undefined && o.gen === this.meshGen) {
-        this.lodTotal = Math.max(this.lodTotal, o.todo)
-        this.progress(1 - o.todo / Math.max(1, this.lodTotal))
+      if (o.gen === this.meshGen) {
+        this.todoTotal = Math.max(this.todoTotal, o.todo)
+        this.progress(1 - o.todo / Math.max(1, this.todoTotal))
       }
-      // Un nivel suelto (lod.fresh false) no quita de la cola a la malla nueva del trozo.
-      for (const it of o.items) { this.uploadQ.push(it); if (!it.lod || it.lod.fresh) this.queued.set(it.id, it) }
+      for (const it of o.items) { this.uploadQ.push(it); this.queued.set(it.id, it) }
       this.scheduleRender()
     } else if (o.type === 'cap') {
       this.applyCap(o)
@@ -3502,8 +3466,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     } else {
       this.doneGen = o.gen
       this.doneSeq = o.seq
-      this.lodTodo = 0
-      if (o.gen === this.meshGen) { this.lodTotal = 0; this.progress(1) }
+      if (o.gen === this.meshGen) { this.todoTotal = 0; this.progress(1) }
       this.truncated = o.truncated
       this._leavesFast = o.fastLeaves
       this._fancyLeavesFit = o.fancyLeavesFit
@@ -3594,15 +3557,14 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     while (this.uploadHead < this.uploadQ.length && (n === 0 || used < budget)) {
       const it = this.uploadQ[this.uploadHead]
       this.uploadQ[this.uploadHead++] = undefined as unknown as ChunkOut
-      if (this.queued.get(it.id) !== it && (!it.lod || it.lod.fresh || this.queued.has(it.id))) continue   // ya hay una versión más nueva en la cola
+      if (this.queued.get(it.id) !== it) continue   // ya hay una versión más nueva en la cola
       this.queued.delete(it.id)
       used += this.applyChunk(it)
       n++
     }
     if (this.uploadHead >= this.uploadQ.length) { this.uploadQ = []; this.uploadHead = 0 }
     if (!n) return
-    this.lodDirty = true
-    if (this.showcase && !(this.lod && this.doneGen >= this.meshGen)) this.requestShadowUpdate()
+    if (this.showcase) this.requestShadowUpdate()
     if (!this.shownFirst) {
       // La build aparece por partes: fuera el "Construyendo modelo…" con lo primero.
       this.shownFirst = true
@@ -3613,59 +3575,38 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   // Pone en escena la versión nueva de un trozo. Devuelve los bytes que sube.
   private applyChunk(it: ChunkOut): number {
     let rec = this.chunks.get(it.id)
-    const lod = it.lod
-    if (lod ? lod.fresh && !lod.quads[0] : it.geo.every((g) => !g)) {
+    if (it.geo.every((g) => !g)) {
       if (rec) { this.disposeChunk(rec); this.chunks.delete(it.id) }
       return 0
     }
     if (!rec) {
-      if (lod && !lod.fresh) return 0
-      rec = { box: it.box, h: it.box[4] - it.box[1] + 1, lv: [null, null, null, null], cur: 0, quads: [], want: 0 }
+      rec = { box: it.box, h: it.box[4] - it.box[1] + 1, meshes: [null, null, null, null], layers: it.layers }
       this.chunks.set(it.id, rec)
     }
     let bytes = 0
-    if (!lod || lod.exact) bytes += this.applyLevel(rec, 0, it.geo, it.layers)
-    for (const l of lod?.levels ?? []) bytes += this.applyLevel(rec, l.level, l.geo, l.layers)
-    if (lod?.fresh) {
-      rec.quads = lod.quads
-      for (let l = 0; l < rec.lv.length; l++) if (l === 0 ? !lod.exact : !lod.levels.some((x) => x.level === l)) this.dropLevel(rec, l)
+    rec.layers = it.layers
+    for (let k = 0; k < KINDS; k++) {
+      const g = it.geo[k]
+      let m = rec.meshes[k]
+      if (!g) {
+        if (m) { this.dropMesh(m); rec.meshes[k] = null }
+        continue
+      }
+      bytes += meshBytes(g)
+      const geo = this.rawToGeo(g, it.box)
+      if (m) this.swapGeo(m, geo)
+      else { m = this.makeMesh(geo, k, geo.userData.raw ? this.direct : null); rec.meshes[k] = m }
     }
-    rec.cur = this.bestLevel(rec)
     this.placeChunk(rec)
-    for (const l of rec.lv) for (const m of l?.meshes ?? []) {
+    // El primer frame en que se ve, sin frustum culling y aunque quede fuera del corte:
+    // así se sube a la GPU ahora y no a mitad de un giro o de un arrastre.
+    for (const m of rec.meshes) {
       if (!m) continue
       m.frustumCulled = false
       if (!m.visible) { m.visible = true; m.geometry.setDrawRange(0, 0) }
     }
     this.fresh.push(rec)
     return bytes
-  }
-
-  private applyLevel(rec: ChunkRec, level: number, geos: (MeshBuffers | null)[], layers: Uint32Array): number {
-    const l = rec.lv[level] ??= { meshes: [null, null, null, null], layers, bytes: 0 }
-    l.layers = layers
-    let bytes = 0
-    for (let k = 0; k < KINDS; k++) {
-      const g = geos[k]
-      let m = l.meshes[k]
-      if (!g) {
-        if (m) { this.dropMesh(m); l.meshes[k] = null }
-        continue
-      }
-      bytes += meshBytes(g)
-      const geo = this.rawToGeo(g, rec.box, this.direct)
-      if (m) this.swapGeo(m, geo)
-      else { m = this.makeMesh(geo, k, this.direct); l.meshes[k] = m }
-    }
-    l.bytes = bytes
-    return bytes
-  }
-
-  private dropLevel(rec: ChunkRec, level: number): void {
-    const l = rec.lv[level]
-    if (!l) return
-    for (const m of l.meshes) if (m) this.dropMesh(m)
-    rec.lv[level] = null
   }
 
   private dropMesh(m: THREE.Mesh): void {
@@ -3680,145 +3621,26 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     this.direct?.dispose()
     this.direct = on ? new ChunkDraw(this.renderer, [0, 1, 2, 3].map((k) => this.kindMat(k)), [false, true, false, false]) : null
     if (this.direct) this.scene.add(...this.direct.proxies)
+    for (const m of [this.opaqueMat, this.transMat, this.entityMat, this.scOpaque, this.scTrans, this.scEntity, this.scEmit]) this.syncPull(m)
+    if (on && this.showcase) this.syncScWaves()
   }
 
-  // El nivel que se enseña: el que le toca o, si no está, el más parecido con más
-  // detalle, y si tampoco, el siguiente más tosco.
-  private bestLevel(rec: ChunkRec): number {
-    for (let l = rec.want; l >= 0; l--) if (rec.lv[l]) return l
-    for (let l = rec.want + 1; l < rec.lv.length; l++) if (rec.lv[l]) return l
-    return 0
+  // El shader que lee los trozos de ChunkDraw, solo mientras haga falta.
+  private syncPull(m: THREE.Material | null): void {
+    if (!m || !!m.userData.pull === !!this.direct) return
+    m.userData.pull = !!this.direct
+    m.needsUpdate = true
   }
 
-  // Detalle por distancia: qué nivel toca a cada trozo desde aquí, cuáles hay que
-  // pedir y cuáles sobran de la GPU.
-  private pickLevels(): void {
-    const plan = this.lod, m = this.model
-    if (!plan || !m || !this.chunks.size) return
-    const cam = this.activeCam
-    let total = 0
-    const sum = [0, 0, 0, 0]
-    for (const r of this.chunks.values()) { total += r.quads[0] ?? 0; for (let l = 0; l < 4; l++) sum[l] += r.quads[l] ?? 0 }
-    const loading = this.doneGen < this.meshGen
-    const W = m.width / 2, H = m.height / 2, L = m.length / 2
-    const eye = this.eyeCell()!
-    // En perspectiva, píxeles por bloque = k / distancia. En iso y orto son los mismos en
-    // toda la build: cuenta como distancia fija, y lo que no sale en pantalla, lejos.
-    const px = this.canvas.clientHeight || 1
-    const persp = cam === this.perspCam
-    const k = persp ? px / (2 * Math.tan((this.perspCam.fov * Math.PI) / 360)) : 1000
-    const flat = persp ? 0 : k / ((px * this.orthoCam.zoom) / (this.orthoCam.top - this.orthoCam.bottom))
-    if (!persp) _frustum.setFromProjectionMatrix(_m4.multiplyMatrices(cam.projectionMatrix, _m4b.copy(cam.matrixWorld).invert()))
-    const dist = (b: number[]) => {
-      let d = flat
-      if (persp) {
-        const x = Math.max(b[0] - eye[0], 0, eye[0] - b[3] - 1), y = Math.max(b[1] - eye[1], 0, eye[1] - b[4] - 1), z = Math.max(b[2] - eye[2], 0, eye[2] - b[5] - 1)
-        d = Math.sqrt(x * x + y * y + z * z)
-      } else if (!_frustum.intersectsBox(_box.set(_va.set(b[0] - W, b[1] - H, b[2] - L), _vb.set(b[3] + 1 - W, b[4] + 1 - H, b[5] + 1 - L)))) d = 1e9
-      return d
-    }
-    const recs = [...this.chunks.entries()].map(([id, r]) => ({ id, r, d: dist(r.box) }))
-    // Con la build a medias, lo que falta (lo más lejano: se malla por cercanía) cuenta
-    // como la media de lo que hay, para no elegir un detalle que luego no quepa.
-    const rest: number[] = []
-    if (loading && this.lodTodo) {
-      const s = CHUNK_XZ, t = CHUNK_Y
-      let n = 0
-      for (let y = 0; y < m.height; y += t) for (let z = 0; z < m.length; z += s) for (let x = 0; x < m.width; x += s) { n++; rest.push(dist([x, y, z, x + s - 1, y + t - 1, z + s - 1])) }
-      rest.sort((a, b) => b - a)
-      rest.length = Math.min(this.lodTodo, n)
-      for (let l = 0; l < 4; l++) sum[l] /= Math.max(1, n - rest.length)
-      total += sum[0] * rest.length
-    }
-    const all = total <= plan.exact
-    const level = (d: number, t: number) => (d * t < 2 * k ? 0 : d * t < 4 * k ? 1 : d * t < 8 * k ? 2 : 3)
-    let t = plan.px
-    if (!all) {
-      for (let i = 0; i < 40; i++, t *= 1.19) {
-        let n = 0
-        for (const { r, d } of recs) n += r.quads[level(d, t)] ?? 0
-        for (const d of rest) n += sum[level(d, t)]
-        if (n <= plan.cap) break
-      }
-    }
-    this.lodPx = all ? 0 : t
-    const ids: number[] = [], levels: number[] = [], miss: { id: number; l: number; p: number }[] = []
-    let bytes = 0
-    for (const { id, r, d } of recs) {
-      let l = all ? 0 : level(d, t)
-      // Justo en el límite entre dos niveles se queda como está, para no ir y venir.
-      if (!all && l > r.want && level(d / 1.12, t) <= r.want) l = r.want
-      r.want = l
-      const c = this.bestLevel(r)
-      if (c !== r.cur) { r.cur = c; this.placeChunk(r) }
-      // Mientras se malla, solo lo que se ve mucho más tosco de lo que toca: el resto,
-      // al acabar, cuando ya se sabe qué detalle cabe.
-      if (!r.lv[l] && r.quads[l] && (!loading || c > l + 1)) miss.push({ id, l, p: c > l ? d : d + 1e6 })   // primero lo que se ve más tosco de lo que toca
-      for (const x of r.lv) if (x) bytes += x.bytes
-    }
-    miss.sort((a, b) => a.p - b.p)
-    for (const x of miss.slice(0, LOD_WANTS)) { ids.push(x.id); levels.push(x.l) }
-    const near: [number, number, number] = all ? [Infinity, Infinity, Infinity] : persp ? [2 * k / t, 4 * k / t, 8 * k / t] : [0, 1, 2].map((i) => (level(flat, t) <= i ? Infinity : 0)) as [number, number, number]
-    const key = `${ids.join()}|${levels.join()}|${this.meshGen}|${near.map((v) => Math.round(v / 8))}`
-    if ((ids.length || this.doneGen < this.meshGen) && key !== this.lodSent) this.send({ type: 'want', ids, levels, eye, near })
-    this.lodSent = key
-    // Lo que no se enseña se queda por si se vuelve, hasta el tope: fuera primero lo más lejano.
-    if (all && !loading) for (const { r } of recs) if (r.lv[0]) for (let l = 1; l < r.lv.length; l++) this.dropLevel(r, l)
-    let over = all ? 0 : bytes - plan.cap * 64 * 1.2
-    if (over > 0) {
-      recs.sort((a, b) => b.d - a.d)
-      for (const { r } of recs) {
-        for (let l = 0; l < r.lv.length - 1 && over > 0; l++) if (r.lv[l] && l !== r.cur && l !== r.want) { over -= r.lv[l]!.bytes; this.dropLevel(r, l) }
-        if (over <= 0) break
-      }
-    }
-  }
-
-  // Desde el bucle: mira los niveles si la cámara o las mallas han cambiado, como mucho
-  // cada LOD_MS.
-  private stepLod(): void {
-    if (!this.lod || this.lodTimer) return
-    const c = this.activeCam as THREE.PerspectiveCamera | THREE.OrthographicCamera, p = c.position, q = c.quaternion
-    const key = `${p.x.toFixed(1)},${p.y.toFixed(1)},${p.z.toFixed(1)},${c.zoom.toFixed(3)},${this.canvas.clientHeight},${c === this.perspCam ? '' : [q.x, q.y, q.z].map((v) => v.toFixed(3))}`
-    if (!this.lodDirty && key === this.lodCam) return
-    const wait = this.lodAt + LOD_MS - performance.now()
-    if (wait > 0) {
-      this.lodTimer = setTimeout(() => { this.lodTimer = null; this.scheduleRender() }, wait)
-      return
-    }
-    this.lodAt = performance.now()
-    this.lodDirty = false
-    this.lodCam = key
-    this.pickLevels()
-  }
-
-  // El plan de este equipo, si la build puede no caber entera.
-  private planLod(m: SchematicModel): LodPlan | null {
-    if (!this.compact) return null
-    if (!this.lodPlan) {
+  // Si la build puede ser gigante para este equipo.
+  private isGiant(m: SchematicModel): boolean {
+    if (!this.compact) return false
+    if (!this.giantFrom) {
       const movil = typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches
       const ram = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8
-      this.lodPlan = movil ? LOD_MOVIL : ram < 8 || lightQualityHint(this.renderer) ? LOD_FLOJA : LOD_FUERTE
+      this.giantFrom = movil ? GIGANTE_MOVIL : ram < 8 || lightQualityHint(this.renderer) ? GIGANTE_FLOJA : GIGANTE_FUERTE
     }
-    return m.totalBlocks * LOD_QUADS_PER_BLOCK > this.lodPlan.exact ? this.lodPlan : null
-  }
-
-  // Píxeles de un atlas para el color medio (null si no se pueden leer).
-  private pixelsOf(t: THREE.Texture | null): AtlasPixels | null {
-    if (!t?.image) return null
-    let p = this.atlasPx.get(t)
-    if (p === undefined) {
-      p = null
-      try {
-        const img = t.image as HTMLImageElement, c = document.createElement('canvas')
-        c.width = img.width; c.height = img.height
-        const ctx = c.getContext('2d', { willReadFrequently: true })!
-        ctx.drawImage(img, 0, 0)
-        p = { w: c.width, h: c.height, data: ctx.getImageData(0, 0, c.width, c.height).data }
-      } catch { /* de otro dominio y sin permiso: sin versiones simplificadas */ }
-      this.atlasPx.set(t, p)
-    }
-    return p
+    return m.totalBlocks * QUADS_PER_BLOCK > this.giantFrom
   }
 
   private makeMesh(geo: THREE.BufferGeometry, kind: number, direct: ChunkDraw | null = null): THREE.Mesh {
@@ -3893,10 +3715,9 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   // Antes se copiaban todos (Float32BufferAttribute hace new Float32Array): un
   // 13-18 % del tirón al subir la malla. La caja va a mano (celdas + 1 de margen
   // por los modelos que asoman): calcularla recorre todos los vértices.
-  private rawToGeo(b: MeshBuffers, box: number[], direct: ChunkDraw | null = null): THREE.BufferGeometry {
+  private rawToGeo(b: MeshBuffers, box: number[]): THREE.BufferGeometry {
     const g = new THREE.BufferGeometry()
-    const raw = direct && 'packed' in b ? direct.upload(b) : null
-    if (raw) g.userData.raw = raw
+    if ('quadPack' in b) g.userData.raw = this.direct!.upload(b)
     else if ('packed' in b) {
       // position lleva 4 valores (el cuarto no se usa): los de 3 de 16 bits, ANGLE los
       // convierte uno a uno en D3D11.
@@ -3916,8 +3737,8 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       g.setIndex(new THREE.BufferAttribute(b.idx, 1))
     }
     // Luz de la exhibición (solo si la malla se pidió con ella, ver MeshOptions.light).
-    if (b.lit && !raw) g.setAttribute('lit', new THREE.BufferAttribute(b.lit, 4, true))
-    g.userData.quads = 'packed' in b ? b.quads : b.idx.length / 6
+    if ('lit' in b && b.lit) g.setAttribute('lit', new THREE.BufferAttribute(b.lit, 4, true))
+    g.userData.quads = 'idx' in b ? b.idx.length / 6 : b.quads
     g.userData.bytes = meshBytes(b)
     // Ya en la GPU, la copia de JS sobra (la misma memoria otra vez).
     if (this.compact) for (const a of Object.values(g.attributes)) if (a instanceof THREE.BufferAttribute) a.onUpload(dropArray)
@@ -3927,7 +3748,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       new THREE.Vector3(box[0] - ox - 1, box[1] - oy - 1, box[2] - oz - 1),
       new THREE.Vector3(box[3] + 1 - ox + 1, box[4] + 1 - oy + 1, box[5] + 1 - oz + 1),
     )
-    if (raw) { g.userData.world = g.boundingBox; return g }
+    if ('quadPack' in b) { g.userData.world = g.boundingBox; return g }
     if ('packed' in b) {
       const o = new THREE.Vector3(...b.origin)
       g.boundingBox.min.sub(o).multiplyScalar(PACK_STEPS)
@@ -3944,27 +3765,24 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const inXZ = !(s.x[1] < b[0] || s.x[0] > b[3] || s.z[1] < b[2] || s.z[0] > b[5])
     let lo = this.dispY[0], hi = this.dispY[1]
     if (this.capY) { if (this.capY.includes(lo)) lo++; if (this.capY.includes(hi)) hi-- }
-    for (let l = 0; l < rec.lv.length; l++) {
-      const lv = rec.lv[l]
-      if (!lv) continue
-      // Las capas de un nivel son de 2^l bloques: la que cruza el corte se dibuja y la
-      // recortan los planos.
-      const step = 1 << l, h = l ? lv.layers.length / 4 - 1 : rec.h
-      const a = Math.floor(Math.max(0, Math.min(rec.h, lo - b[1])) / step), z = Math.min(h, Math.ceil(Math.max(0, Math.min(rec.h, hi - b[1] + 1)) / step))
-      for (let k = 0; k < KINDS; k++) {
-        const m = lv.meshes[k]
-        if (!m) continue
-        const st = lv.layers[k * (h + 1) + a], en = lv.layers[k * (h + 1) + z]
-        if (l !== rec.cur || !inXZ || z <= a || en <= st) { m.visible = false; continue }
-        m.geometry.setDrawRange(st * 6, (en - st) * 6)
-        m.visible = true
-      }
+    const h = rec.h
+    const a = Math.max(0, Math.min(h, lo - b[1])), z = Math.max(0, Math.min(h, hi - b[1] + 1))
+    for (let k = 0; k < KINDS; k++) {
+      const m = rec.meshes[k]
+      if (!m) continue
+      const st = rec.layers[k * (h + 1) + a], en = rec.layers[k * (h + 1) + z]
+      if (!inXZ || z <= a || en <= st) { m.visible = false; continue }
+      // Los de ChunkDraw llevan sus capas por grupos: ahí solo cuenta cuántos quads son.
+      const raw = m.geometry.userData.raw as RawGeo | undefined
+      if (raw) raw.layers = [a, z]
+      m.geometry.setDrawRange(raw ? 0 : st * 6, (en - st) * 6)
+      m.visible = true
     }
   }
 
   private settleFresh(): void {
     for (const rec of this.fresh) {
-      for (const l of rec.lv) for (const m of l?.meshes ?? []) if (m) m.frustumCulled = true
+      for (const m of rec.meshes) if (m) m.frustumCulled = true
       this.placeChunk(rec)
     }
     this.fresh = []
@@ -3975,7 +3793,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   }
 
   private disposeChunk(rec: ChunkRec): void {
-    for (let l = 0; l < rec.lv.length; l++) this.dropLevel(rec, l)
+    for (const m of rec.meshes) if (m) this.dropMesh(m)
   }
 
   private disposeCap(): void {
@@ -4020,7 +3838,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const m = this.model
     if (this.workerModel !== m) {
       this.setShare(m)
-      this.setDirect(this.share > 1 || !!this.planLod(m))
+      this.setDirect(this.isGiant(m))
       // El worker se queda con su copia de los bloques: el corte en Y se malla en
       // cada frame del arrastre y mandárselos cada vez no es una opción.
       // Sin worker no hace falta copia (mismo hilo, no se modifican).
@@ -4044,13 +3862,6 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (atlasRaw !== this.sentAtlas) msg.atlasRaw = atlasRaw
     if (dbRaw !== this.sentDb) msg.dbRaw = dbRaw
     if (manifest !== this.sentManifest) msg.entityManifest = manifest
-    if (opts.lod) {
-      const px: [THREE.Texture | null, THREE.Texture | null] = [this.atlas?.texture ?? null, this.entityMat.map]
-      if (px[0] !== this.sentPx[0]) msg.blockPixels = this.pixelsOf(px[0])
-      if (px[1] !== this.sentPx[1]) msg.entityPixels = this.pixelsOf(px[1])
-      this.sentPx = px
-      this.lodSent = ''
-    }
     this.sentAtlas = atlasRaw; this.sentDb = dbRaw; this.sentManifest = manifest
     this.send(msg)
   }
@@ -4065,13 +3876,10 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   // Con la luz por vértice en exhibición, o en la vista normal desde que se hizo de
   // noche con el cielo de Minecraft: si no, la malla es la de siempre.
   private meshOptions(): MeshOptions {
-    const lod = this.model ? this.planLod(this.model) : null
-    this.lod = lod && this.pixelsOf(this.atlas?.texture ?? null) ? lod : null
-    const k = (this.canvas.clientHeight || 1) / (2 * Math.tan((this.perspCam.fov * Math.PI) / 360)) / (this.lodPx || this.lod?.px || 1)
     return {
       ao: this.ao, leaves: this.leavesMode, light: this.showcase || this.scPending || this.nightLatch,
-      compact: this.compact, maxQuads: this.compact ? MAX_QUADS_VIEWER : undefined,
-      lod: this.lod ? { exact: this.lod.exact, near: [2 * k, 4 * k, 8 * k] } : undefined,
+      compact: this.compact, maxQuads: !this.compact ? undefined : this.direct && this.giantFrom === GIGANTE_FUERTE ? MAX_QUADS_GIGANTE : MAX_QUADS_VIEWER,
+      quadPack: !!this.direct,
     }
   }
 
@@ -4627,7 +4435,6 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     // los siguientes (la build aparece por partes y el frame no se congela).
     this.flushUploads(UPLOAD_BYTES)
     if (this.uploadHead < this.uploadQ.length) this.scheduleRender()
-    this.stepLod()
 
     this.updateNearFar()
     if (this.onHeading) this.emitHeading()

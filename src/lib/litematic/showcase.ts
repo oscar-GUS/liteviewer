@@ -22,6 +22,7 @@
 // niebla, luz de bloque y tono, con una sombra simple y sin nada animado.
 
 import * as THREE from 'three'
+import { pullable } from './chunkDraw'
 
 export type ScQuality = 'alta' | 'ligera'
 /** Qué capa pinta un material: lo opaco, lo translúcido (agua, cristal) o lo que da luz. */
@@ -586,6 +587,7 @@ class SunShadow {
           '#include <dithering_fragment>\n\tgl_FragColor = vec4(gl_FragCoord.z, 0.0, 0.0, 1.0);')
       }
       d.customProgramCacheKey = () => 'lv-sc-sombra'
+      pullable(d)
       this.depthMats.set(src, d)
       // Se suelta con su material (los de marcos, vagonetas y mobs se rehacen en
       // cada corte): si no, el mapa se quedaba con los dos para siempre.
@@ -598,6 +600,7 @@ class SunShadow {
       src.addEventListener('dispose', drop)
       dd.userData.drop = drop
     }
+    if (!!d.userData.pull !== !!s.userData.pull) { d.userData.pull = !!s.userData.pull; d.needsUpdate = true }
     const map = s.alphaTest > 0 ? s.map ?? null : null
     if (d.map !== map || d.alphaTest !== (map ? s.alphaTest : 0)) {
       d.map = map; d.alphaTest = map ? s.alphaTest : 0; d.needsUpdate = true
@@ -915,6 +918,8 @@ ${GLSL_LIGHT}`)
     this.waves = w
     for (const m of this.mats) m.needsUpdate = true
   }
+
+  get waving(): boolean { return this.waves }
 
   /** Niebla a la medida de lo que se ve: caja en el mundo y radio de la build. */
   setFog(box: THREE.Box3, radius: number): void {

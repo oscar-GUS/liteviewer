@@ -25,7 +25,7 @@ import {
   IAtlas, MeshOptions, SliceRange, RawBuffers, PackedBuffers, MAX_QUADS,
 } from './buildMesh'
 import { BlockGrid, BlockGridData } from './blockGrid'
-import { AtlasPixels, LodBuilder, LOD_LEVELS } from './lod'
+import { QuadBuffers, QuadPacker } from './quadPack'
 import { ModelDB, ModelsData } from './models'
 import { EntityAtlas, EntityManifest, makeEntityAtlas } from './blockEntities'
 
@@ -81,13 +81,7 @@ export type MesherIn =
     atlasRaw?: AtlasRaw | null
     dbRaw?: ModelsData | null
     entityManifest?: EntityManifest | null
-    /** Píxeles de los dos atlas, con MeshOptions.lod (para el color medio). */
-    blockPixels?: AtlasPixels | null
-    entityPixels?: AtlasPixels | null
   }
-  // Con MeshOptions.lod: niveles que el visor necesita y no tiene (sustituye a lo que
-  // pidiera antes), y desde dónde mira ahora, para los trozos que falten por mallar.
-  | { type: 'want'; ids: number[]; levels: number[]; eye: [number, number, number]; near: [number, number, number] }
   // Corte nuevo (seq crece en cada cambio).
   | { type: 'slice'; seq: number; slice: SliceRange }
   // Capa fantasma (la de debajo en el modo capa a capa), o ninguna.
@@ -97,8 +91,9 @@ export type MesherIn =
   // vez, se remalla solo lo que se malló sin luz. Cuenta como un corte (seq).
   | { type: 'light'; seq: number; on: boolean }
 
-/** Búferes de una malla: los de siempre o los compactos (MeshOptions.compact). */
-export type MeshBuffers = RawBuffers | PackedBuffers
+/** Búferes de una malla: los de siempre, los compactos (MeshOptions.compact) o, en los
+ *  trozos de las builds gigantes, los de MeshOptions.quadPack. */
+export type MeshBuffers = RawBuffers | PackedBuffers | QuadBuffers
 
 /** Lo que ocupan en la GPU, sin contar los índices de los compactos (son compartidos). */
 export function meshBytes(g: MeshBuffers): number {
@@ -113,23 +108,13 @@ export interface ChunkOut {
   box: number[]
   /** MESH_KINDS: opaco, translúcido, entidades y emisivo. Todo null = el trozo se queda vacío. */
   geo: (MeshBuffers | null)[]
-  /** Quad donde empieza cada capa del trozo (ver RegionMesh.layers). */
+  /** Quad donde empieza cada capa del trozo (ver RegionMesh.layers). Los QuadBuffers
+   *  llevan las suyas. */
   layers: Uint32Array
-  /** Solo con MeshOptions.lod. `geo` puede no venir (exact false) aunque el trozo no esté vacío. */
-  lod?: ChunkLods
-}
-
-export interface ChunkLods {
-  /** Malla nueva del trozo: las versiones de antes que no vengan ya no valen. */
-  fresh: boolean
-  exact: boolean
-  levels: { level: number; geo: (PackedBuffers | null)[]; layers: Uint32Array }[]
-  /** Quads de cada nivel, vengan o no. */
-  quads: number[]
 }
 
 export type MesherOut =
-  | { type: 'chunks'; gen: number; fastLeaves: boolean; items: ChunkOut[]; todo?: number }   // todo: con lod, trozos por mallar
+  | { type: 'chunks'; gen: number; fastLeaves: boolean; items: ChunkOut[]; todo: number }   // todo: trozos por mallar
   // Tapa del corte `seq`: las capas `layers` mallada con el corte entero. `starts`:
   // quad donde empieza cada una en cada búfer (RegionMesh.layers).
   | { type: 'cap'; gen: number; seq: number; slice: SliceRange; layers: number[]; starts: Uint32Array; geo: (MeshBuffers | null)[] }
@@ -221,17 +206,7 @@ export class ChunkMesher {
   private stopped = false
   private readonly scratch = new MeshScratch()
 
-  // Versiones simplificadas (MeshOptions.lod): lo que ha pedido el visor, y cuántos
-  // quads exactos lleva mandados sin que los pida.
-  private blockPixels: AtlasPixels | null = null
-  private entityPixels: AtlasPixels | null = null
-  private lods: LodBuilder | null = null
-  private wants: { ids: number[]; levels: number[] } | null = null
-  private wantAt = 0
-  private eye: [number, number, number] = [0, 0, 0]
-  private near: [number, number, number] = [0, 0, 0]
-  private sentExact = 0
-  private sentOf = new Int32Array(0)
+  private readonly packer = new QuadPacker()
 
   constructor(
     private readonly post: (m: MesherOut, transfer: Transferable[]) => void,
@@ -244,18 +219,10 @@ export class ChunkMesher {
     else if (m.type === 'build') this.build(m)
     else if (m.type === 'ghost') this.setGhost(m.y)
     else if (m.type === 'light') this.setLight(m.seq, m.on)
-    else if (m.type === 'want') {
-      this.wants = { ids: m.ids, levels: m.levels }
-      this.wantAt = 0
-      this.eye = m.eye
-      this.near = m.near
-      this.schedule()
-    }
     else this.setSlice(m.seq, m.slice)
   }
 
-  // Con versiones simplificadas no hay tope de build: el visor lleva la cuenta.
-  private get maxQuads(): number { return this.lods ? Infinity : this.opts?.maxQuads ?? MAX_QUADS }
+  private get maxQuads(): number { return this.opts?.maxQuads ?? MAX_QUADS }
 
   private get lightOn(): boolean { return !!this.prep?.light && !this.lightOff }
 
@@ -294,8 +261,6 @@ export class ChunkMesher {
     this.meshedLit = new Uint8Array(this.n)
     this.shown = new Uint8Array(this.n)
     this.quads = new Int32Array(this.n * 4)
-    this.sentOf = new Int32Array(this.n)
-    this.wants = null
     this.trunc = new Uint8Array(this.n)
     this.totals = [0, 0, 0, 0]
     this.limited = false
@@ -327,18 +292,6 @@ export class ChunkMesher {
     this.trunc.fill(0)
     this.totals = [0, 0, 0, 0]
     this.limited = false
-    if (m.blockPixels !== undefined) this.blockPixels = m.blockPixels
-    if (m.entityPixels !== undefined) this.entityPixels = m.entityPixels
-    this.wants = null
-    this.sentExact = 0
-    this.sentOf.fill(0)
-    this.lods = null
-    if (m.opts?.lod && m.opts.compact && this.atlas) {
-      const [u0, v0, u1, v1] = this.atlas.uv(this.atlas.whiteIndex)
-      this.lods = new LodBuilder(this.blockPixels, this.entityPixels, [(u0 + u1) / 2, (v0 + v1) / 2])
-      this.eye = m.eye ?? [this.model.width / 2, this.model.height / 2, this.model.length / 2]
-      this.near = m.opts.lod.near
-    }
     this.sortOrder(m.eye ?? null)
     this.markDirty()
     this.capDirty = capLayers(this.slice, this.model.height).length > 0
@@ -465,23 +418,17 @@ export class ChunkMesher {
     const transfer: Transferable[] = []
     let bytes = 0
     while (now() - t0 < SLICE_MS && bytes < SLICE_BYTES) {
-      // Lo que se está viendo y no tiene su detalle, antes que lo que falta por mallar.
-      let it = this.nextWant()
-      if (!it) {
-        const i = this.nextDirty()
-        if (i < 0) break
-        this.dirty[i] = 0
-        it = this.meshChunk(i)
-      }
+      const i = this.nextDirty()
+      if (i < 0) break
+      this.dirty[i] = 0
+      const it = this.meshChunk(i)
       if (!it) continue
       items.push(it)
-      for (const l of [it, ...(it.lod?.levels ?? [])]) {
-        transfer.push(l.layers.buffer)
-        for (const g of l.geo) if (g) { transfer.push(...bufs(g)); bytes += meshBytes(g) }
-      }
+      transfer.push(it.layers.buffer)
+      for (const g of it.geo) if (g) { transfer.push(...bufs(g)); bytes += meshBytes(g) }
     }
-    if (items.length) this.post({ type: 'chunks', gen: this.gen, fastLeaves: this.prep.fastLeaves, items, todo: this.lods ? this.todo() : undefined }, transfer)
-    if (this.capDirty || this.ghostDirty || this.wants || this.nextDirty() >= 0) { this.schedule(); return }
+    if (items.length) this.post({ type: 'chunks', gen: this.gen, fastLeaves: this.prep.fastLeaves, items, todo: this.todo() }, transfer)
+    if (this.capDirty || this.ghostDirty || this.nextDirty() >= 0) { this.schedule(); return }
     if (this.retry) {
       // Con la build truncada, lo que han soltado o encogido los trozos de esta
       // vuelta va a los truncados (antes no podía: se mallan por cercanía).
@@ -536,57 +483,16 @@ export class ChunkMesher {
     this.meshedKey[i] = key
     if (t && !this.limited) this.limit()
     const empty = r.geo.every((g) => !g)
-    if (this.lods) {
-      const levels = empty ? [] : this.lodsOf(r.geo as (PackedBuffers | null)[], box, b)
-      const quads = [r.quads[0] + r.quads[1] + r.quads[2] + r.quads[3], ...levels.map((l) => countQuads(l.geo))]
-      if (empty && !this.shown[i]) return null
-      this.shown[i] = empty ? 0 : 1
-      this.sentExact -= this.sentOf[i]
-      const lv = this.levelOf(b)
-      const exact = !empty && (lv === 0 || this.sentExact + quads[0] <= this.opts!.lod!.exact)
-      this.sentOf[i] = exact ? quads[0] : 0
-      this.sentExact += this.sentOf[i]
-      return {
-        id: i, box: b, geo: exact ? r.geo : [null, null, null, null], layers: r.layers,
-        lod: { fresh: true, exact, levels: levels.filter((l) => l.level > 1 || l.level === lv), quads },
-      }
-    }
     if (empty && !this.shown[i]) return null
     this.shown[i] = empty ? 0 : 1
-    return { id: i, box: b, geo: r.geo, layers: y0 === b[1] && y1 === b[4] ? r.layers : padLayers(r.layers, b, y0, y1) }
-  }
-
-  // Nivel que toca a esa distancia de la cámara (ver LodOptions.near).
-  private levelOf(b: number[]): number {
-    let d = 0
-    for (let a = 0; a < 3; a++) { const e = Math.max(b[a] - this.eye[a], 0, this.eye[a] - b[a + 3] - 1); d += e * e }
-    d = Math.sqrt(d)
-    return d < this.near[0] ? 0 : d < this.near[1] ? 1 : d < this.near[2] ? 2 : 3
-  }
-
-  private lodsOf(geo: (PackedBuffers | null)[], box: SliceRange, b: number[]): ChunkLods['levels'] {
-    const off: [number, number, number] = [box.x[0] - b[0], box.y[0] - b[1], box.z[0] - b[2]]
-    return this.lods!.build(geo, this.cs, this.cy, off).map((l, k) => ({ level: k + 1, ...l }))
-  }
-
-  // Siguiente nivel pedido por el visor. Lo que está por mallar no: ya saldrá con el
-  // nivel que le toque.
-  private nextWant(): ChunkOut | null {
-    while (this.wants) {
-      const w = this.wants
-      if (this.wantAt >= w.ids.length) { this.wants = null; break }
-      const i = w.ids[this.wantAt], level = w.levels[this.wantAt++]
-      if (i >= this.n || this.dirty[i] || this.meshedKey[i] === null || !this.lods) continue
-      const b = this.boxOf(i), s = this.slice, m = this.model!
-      const box: SliceRange = { x: [Math.max(b[0], s.x[0]), Math.min(b[3], s.x[1])], y: [b[1], b[4]], z: [Math.max(b[2], s.z[0]), Math.min(b[5], s.z[1])] }
-      if (box.x[0] > box.x[1] || box.z[0] > box.z[1]) continue
-      const r = meshRegion(this.prep!, box, { x: s.x, y: [0, m.height - 1], z: s.z }, { limits: [Infinity, Infinity, Infinity, Infinity], scratch: this.scratch, light: this.lightOn })
-      const lod: ChunkLods = { fresh: false, exact: level === 0, levels: [], quads: [] }
-      if (level === 0) return { id: i, box: b, geo: r.geo, layers: r.layers, lod }
-      lod.levels = this.lodsOf(r.geo as (PackedBuffers | null)[], box, b).filter((l) => l.level === level)
-      return { id: i, box: b, geo: [null, null, null, null], layers: r.layers, lod }
+    const layers = y0 === b[1] && y1 === b[4] ? r.layers : padLayers(r.layers, b, y0, y1)
+    let geo: (MeshBuffers | null)[] = r.geo
+    if (this.opts?.quadPack) {
+      const h1 = layers.length / 4
+      // Lo translúcido (la capa 1) se queda en su orden, que es en el que se mezcla.
+      geo = r.geo.map((g, k) => (g && 'packed' in g ? this.packer.pack(g, layers.subarray(k * h1, (k + 1) * h1), k !== 1) : g))
     }
-    return null
+    return { id: i, box: b, geo, layers }
   }
 
   private sendCap(): void {
@@ -617,14 +523,8 @@ export class ChunkMesher {
   }
 }
 
-function countQuads(geo: (PackedBuffers | null)[]): number {
-  let n = 0
-  for (const g of geo) if (g) n += g.quads
-  return n
-}
-
-// Búferes de una malla, para pasarlos al hilo principal sin copiarlos.
 function bufs(g: MeshBuffers): ArrayBuffer[] {
+  if ('quadPack' in g) return [g.data.buffer, g.starts.buffer] as ArrayBuffer[]
   const out = 'packed' in g ? [g.geo.buffer, g.col.buffer] as ArrayBuffer[] : [g.pos.buffer, g.uv.buffer, g.col.buffer, g.idx.buffer, g.pal.buffer] as ArrayBuffer[]
   if (g.lit) out.push(g.lit.buffer as ArrayBuffer)
   return out

@@ -44,15 +44,8 @@ export interface MeshOptions {
   compact?: boolean
   /** Tope de quads por capa de malla en toda la build (por defecto MAX_QUADS). */
   maxQuads?: number
-  /** Builds que pueden pasar del presupuesto: versiones simplificadas de los trozos (lod.ts). */
-  lod?: LodOptions
-}
-
-export interface LodOptions {
-  /** Quads exactos que se mandan sin pedirlos; si la build entera cabe, sale como siempre. */
-  exact: number
-  /** Distancia (bloques) a la cámara hasta la que va cada nivel: exacto, 1 y 2. Más allá, el 3. */
-  near: [number, number, number]
+  /** Con `compact`, en builds gigantes: los trozos en QuadBuffers (quadPack.ts). */
+  quadPack?: boolean
 }
 
 // Último byte de RawBuffers.lit: qué es la cara, para el sombreado de la exhibición
