@@ -167,7 +167,6 @@ export default function VisorLocal() {
           <div className="w-10 h-10 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin" />
           <p className="text-sm text-[#A1A1AA]">{tx.procesando}</p>
           <p className="text-xs text-[#52525A]">{fileName}</p>
-          {/* La barra, solo si la lectura da para verla (los normales entran al momento). */}
           <div role="progressbar" aria-label={tx.procesando} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(avance * 100)}
             className="w-56 h-1 rounded-full bg-[#1E1E21] overflow-hidden">
             <div className="h-full bg-[#F4811F] transition-[width] duration-200" style={{ width: `${avance * 100}%` }} />

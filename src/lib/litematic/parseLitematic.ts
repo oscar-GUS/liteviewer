@@ -54,6 +54,8 @@ export class LitematicReader {
   private second = false
   found = false
 
+  /** Han llegado bloques sin poder decodificarse aún: habrá segunda pasada. */
+  get late(): boolean { return [...this.regions.values()].some((r) => r.late) }
   get again(): boolean { return [...this.regions.values()].some((r) => r.late && !r.grid && !!r.size && !!r.palette) }
 
   startSecondPass(): void { this.second = true }

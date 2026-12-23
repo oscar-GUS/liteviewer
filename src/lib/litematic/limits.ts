@@ -1,9 +1,9 @@
-// Límite de tamaño para renderizar/previsualizar en 3D.
+// Límite de tamaño para las miniaturas y para convertir desde y a Bedrock.
 //
-// Un navegador no puede montar una malla texturada de millones de bloques
-// (cientos de millones de vértices → se queda sin memoria y la geometría se
-// trunca, saliendo un render roto tipo "wireframe transparente"). Por encima de
-// este umbral mostramos un aviso limpio en vez de intentar renderizar.
+// El visor no lo usa: lee en streaming y dibuja por trozos con un tope de memoria
+// (SchematicViewer, planes LOD_*). Las miniaturas pintan la malla exacta entera al
+// doble de su tamaño, y las de Bedrock trabajan con un array por celda: por encima de
+// este umbral se quedarían sin memoria.
 
 // nº de bloques no-aire. Con greedy meshing los quads reales son bastantes
 // menos que el nº de bloques (caras interiores descartadas), y el mesher trunca
@@ -19,7 +19,7 @@ export const MAX_DECOMPRESSED_BYTES = 200 * 1024 * 1024
 
 interface Dim { totalBlocks: number; width: number; height: number; length: number }
 
-/** ¿Es demasiado grande para previsualizar en 3D de forma fiable? */
+/** ¿Es demasiado grande para sacarle la miniatura de forma fiable? */
 export function isTooLargeToRender(m: Dim): boolean {
   return m.totalBlocks > MAX_RENDER_BLOCKS
     || (m.width * m.height * m.length) > MAX_RENDER_VOLUME

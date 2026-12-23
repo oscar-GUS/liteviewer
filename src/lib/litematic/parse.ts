@@ -36,8 +36,14 @@ export async function parseSchematicBuffer(buf: ArrayBuffer, fileName: string, o
 export async function readSchematic(bytes: Uint8Array, fileName: string, hooks: ReadHooks = {}): Promise<SchematicModel> {
   const lower = fileName.toLowerCase()
   const lite = new LitematicReader(), schem = new SchemReader()
+  // Con dos pasadas (ver abajo), la primera casi no hace nada: un tercio del progreso.
+  let shown = 0
+  const progress = (first: boolean, f: number) => {
+    const v = !first ? 0.35 + 0.65 * f : lite.late || schem.late ? 0.35 * f : f
+    if (v > shown) hooks.onProgress?.(shown = v)
+  }
   const pass = async (first: boolean) => {
-    const s = new NbtStream(bytes, hooks)
+    const s = new NbtStream(bytes, { ...hooks, onProgress: hooks.onProgress && ((f) => progress(first, f)) })
     try {
       await s.root()
       await s.compound(async (key, type) => {

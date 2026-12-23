@@ -15,7 +15,7 @@ const IN_CHUNK = 16 * 1024
 const YIELD_MS = 40
 
 export interface ReadHooks {
-  /** De 0 a 1, según lo leído del archivo. */
+  /** De 0 a 1, según lo leído. */
   onProgress?: (f: number) => void
   signal?: AbortSignal
   /** En un worker no hace falta ceder el hilo (y cada pausa cuesta 4 ms). */
@@ -37,11 +37,19 @@ export class NbtStream {
   private view: DataView<ArrayBufferLike> = new DataView(new ArrayBuffer(0))
   private reader: ReadableStreamDefaultReader<Uint8Array> | null = null
   private fed = 0
+  private got = 0     // bytes ya descomprimidos
+  private total = 0   // los que saldrán, si se sabe
   private last = now()
 
   constructor(private readonly src: Uint8Array, private readonly hooks: ReadHooks = {}) {
     const format = formatOf(src)
     if (!format) { this.setBuf(src); this.fed = src.length; return }
+    // Un gzip acaba con su tamaño sin comprimir. Lo leído del archivo no sirve para el
+    // progreso: el final de una build enorme es casi todo aire y ocupa muy poco.
+    if (format === 'gzip' && src.length > 18) {
+      const n = new DataView(src.buffer, src.byteOffset, src.byteLength).getUint32(src.length - 4, true)
+      if (n > src.length) this.total = n
+    }
     const source = new ReadableStream<Uint8Array>({
       pull: (c) => {
         if (this.fed >= src.length) { c.close(); return }
@@ -74,7 +82,7 @@ export class NbtStream {
   private async more(): Promise<boolean> {
     if (this.hooks.signal?.aborted) throw new DOMException('Cancelado', 'AbortError')
     if (now() - this.last > YIELD_MS) {
-      this.hooks.onProgress?.(this.src.length ? this.fed / this.src.length : 1)
+      this.hooks.onProgress?.(this.total ? Math.min(1, this.got / this.total) : this.src.length ? this.fed / this.src.length : 1)
       if (!this.hooks.noYield) await new Promise<void>((r) => setTimeout(r, 0))
       this.last = now()
       if (this.hooks.signal?.aborted) throw new DOMException('Cancelado', 'AbortError')
@@ -82,6 +90,7 @@ export class NbtStream {
     if (!this.reader) return false
     const r = await this.reader.read()
     if (r.done || !r.value) return false
+    this.got += r.value.length
     const left = this.avail
     if (!left) { this.setBuf(r.value); return true }
     const b = new Uint8Array(left + r.value.length)

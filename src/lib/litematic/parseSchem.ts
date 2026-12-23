@@ -38,7 +38,7 @@ export class SchemReader {
   private author: string | undefined
   private readonly v2: Source & { legacyTiles?: TileInfo[] } = {}
   private readonly v3: Source = {}
-  private late = false
+  late = false
   private second = false
   /** Si ha salido alguna clave de este formato. */
   found = false

@@ -76,6 +76,7 @@ export class LightField {
 
   /** La luz de una caja (incluida), con los mismos parámetros que BlockGrid.readBox. */
   readBox(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, out: Uint8Array, at0: number, strideZ: number, strideY: number): void {
+    if (this.readFresh(x0, y0, z0, x1, y1, z1, out, at0, strideZ, strideY)) return
     for (let sy = y0 >> 4; sy <= y1 >> 4; sy++) {
       const ya = Math.max(y0, sy << 4), yb = Math.min(y1, (sy << 4) + 15)
       for (let sz = z0 >> 4; sz <= z1 >> 4; sz++) {
@@ -98,6 +99,38 @@ export class LightField {
     }
   }
 
+  // Un trozo entero con su margen de una celda, que es lo que pide la malla. Al calcular
+  // un trozo, el halo deja buena también la luz de ese margen (a 15 celdas del borde de
+  // la caja ya no llega nada de fuera), así que sale todo de una vez. Pasando por los
+  // vecinos había que calcularlos también, y con la malla repartida entre varios workers
+  // cada uno acababa calculando la build casi entera.
+  private readFresh(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, out: Uint8Array, at0: number, strideZ: number, strideY: number): boolean {
+    const ix = (x0 + 1) >> 6, iy = (y0 + 1) >> 6, iz = (z0 + 1) >> 6
+    if (x1 > (ix + 1) * CH || y1 > (iy + 1) * CH || z1 > (iz + 1) * CH) return false
+    const id = (iy * this.nz + iz) * this.nx + ix
+    let miss = false
+    for (let y = y0 >> 6; y <= y1 >> 6; y++) for (let z = z0 >> 6; z <= z1 >> 6; z++) for (let x = x0 >> 6; x <= x1 >> 6; x++) {
+      if (!this.chunks.has((y * this.nz + z) * this.nx + x)) miss = true
+    }
+    if (!miss) return false
+    if (this.boxId !== id) {   // la malla lee el trozo por partes: con calcularlo una vez basta
+      const old = this.chunks.get(id)
+      if (old) { this.chunks.delete(id); this.bytes -= old.bytes; if (id === this.lastId) this.lastId = -1 }
+      this.chunk(ix, iy, iz)
+    }
+    const b = this.box, n = x1 - x0 + 1
+    for (let y = y0; y <= y1; y++) for (let z = z0; z <= z1; z++) {
+      const w = at0 + (y - y0) * strideY + (z - z0) * strideZ
+      if (!b) { out.fill(0xf0, w, w + n); continue }
+      const i = ((y - b.y0) * b.l + (z - b.z0)) * b.w + (x0 - b.x0)
+      for (let j = 0; j < n; j++) out[w + j] = this.out[i + j]
+    }
+    return true
+  }
+
+  // Caja del último trozo calculado, que sigue en `out` (null: era todo cielo abierto).
+  private box: { x0: number; y0: number; z0: number; w: number; l: number } | null = null
+  private boxId = -1
   private lastId = -1
   private last: LightChunk | null = null
   private chunk(ix: number, iy: number, iz: number): LightChunk {
@@ -193,10 +226,14 @@ export class LightField {
     for (let sy = y0 >> 4; sy <= (y1 - 1) >> 4 && !emits; sy++)
       for (let sz = z0 >> 4; sz <= (z1 - 1) >> 4 && !emits; sz++)
         for (let sx = x0 >> 4; sx <= (x1 - 1) >> 4 && !emits; sx++) emits = lit(sy, sz, sx)
-    if (cy0 >= top && !emits) { uni.fill(0xf0); return { uni, data, bytes: 256 } }
+    // (Contando la capa de debajo, que también se lee de aquí: ver readFresh.)
+    this.box = null
+    this.boxId = ((cy0 / CH) * this.nz + cz0 / CH) * this.nx + cx0 / CH
+    if ((cy0 - 1 >= top || top === 0) && !emits) { uni.fill(0xf0); return { uni, data, bytes: 256 } }
 
     const w = x1 - x0, h = y1 - y0, l = z1 - z0, wl = w * l, n = wl * h
     if (this.cells.length < n) { this.cells = new Uint16Array(n); this.out = new Uint8Array(n) }
+    this.box = { x0, y0, z0, w, l }
     const cells = this.cells, out = this.out
     blocks.readBox(x0, y0, z0, x1 - 1, y1 - 1, z1 - 1, cells, 0, w, wl)
     this.qh = this.qt = 0
