@@ -93,17 +93,7 @@ function saveHechas(model: SchematicModel, set: Set<number>) {
 function rangoCapas(m: SchematicModel): [number, number] {
   const aire = new Uint8Array(m.palette.length)
   m.palette.forEach((p, i) => { aire[i] = !p || isAir(p.name) ? 1 : 0 })
-  const WL = m.width * m.length
-  const vacia = (y: number) => {
-    const o = y * WL
-    for (let i = 0; i < WL; i++) if (!aire[m.blocks[o + i]]) return false
-    return true
-  }
-  let y0 = 0
-  while (y0 < m.height - 1 && vacia(y0)) y0++
-  let y1 = m.height - 1
-  while (y1 > y0 && vacia(y1)) y1--
-  return [y0, y1]
+  return m.blocks.layerRange(aire)
 }
 
 // El valor tras `ms` sin cambiar (la lista del corte no se rehace en cada tic del slider).
@@ -670,7 +660,7 @@ const ROT_CCW: Record<string, string> = { north: 'west', west: 'south', south: '
 
 function blockNameAt(m: SchematicModel, x: number, y: number, z: number): string | null {
   if (x < 0 || y < 0 || z < 0 || x >= m.width || y >= m.height || z >= m.length) return null
-  return m.palette[m.blocks[cellIndex(m.width, m.length, x, y, z)]]?.name ?? null
+  return m.palette[m.blocks.get(x, y, z)]?.name ?? null
 }
 
 // La otra mitad de un cofre doble (Minecraft: left→facing girado en sentido horario,

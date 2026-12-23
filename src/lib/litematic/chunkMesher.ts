@@ -22,8 +22,9 @@
 
 import {
   prepareMesh, meshRegion, fancyLeavesFit, MeshPrep, MeshScratch,
-  IAtlas, MeshOptions, SliceRange, RawBuffers, MAX_QUADS,
+  IAtlas, MeshOptions, SliceRange, RawBuffers, PackedBuffers, MAX_QUADS,
 } from './buildMesh'
+import { BlockGrid, BlockGridData } from './blockGrid'
 import { ModelDB, ModelsData } from './models'
 import { EntityAtlas, EntityManifest, makeEntityAtlas } from './blockEntities'
 
@@ -59,7 +60,7 @@ export type MesherIn =
   | {
     type: 'model'
     width: number; height: number; length: number
-    blocks: Uint16Array
+    blocks: BlockGridData
     palette: { name: string; properties?: Record<string, string> }[]
     chunk?: [number, number]
   }
@@ -86,12 +87,22 @@ export type MesherIn =
   // vez, se remalla solo lo que se malló sin luz. Cuenta como un corte (seq).
   | { type: 'light'; seq: number; on: boolean }
 
+/** Búferes de una malla: los de siempre o los compactos (MeshOptions.compact). */
+export type MeshBuffers = RawBuffers | PackedBuffers
+
+/** Lo que ocupan en la GPU, sin contar los índices de los compactos (son compartidos). */
+export function meshBytes(g: MeshBuffers): number {
+  let n = 0
+  for (const b of bufs(g)) n += b.byteLength
+  return n
+}
+
 export interface ChunkOut {
   id: number
   /** Celdas del trozo [x0, y0, z0, x1, y1, z1], enteras (sin recortar por el corte). */
   box: number[]
   /** MESH_KINDS: opaco, translúcido, entidades y emisivo. Todo null = el trozo se queda vacío. */
-  geo: (RawBuffers | null)[]
+  geo: (MeshBuffers | null)[]
   /** Quad donde empieza cada capa del trozo (ver RegionMesh.layers). */
   layers: Uint32Array
 }
@@ -100,9 +111,9 @@ export type MesherOut =
   | { type: 'chunks'; gen: number; fastLeaves: boolean; items: ChunkOut[] }
   // Tapa del corte `seq`: las capas `layers` mallada con el corte entero. `starts`:
   // quad donde empieza cada una en cada búfer (RegionMesh.layers).
-  | { type: 'cap'; gen: number; seq: number; slice: SliceRange; layers: number[]; starts: Uint32Array; geo: (RawBuffers | null)[] }
+  | { type: 'cap'; gen: number; seq: number; slice: SliceRange; layers: number[]; starts: Uint32Array; geo: (MeshBuffers | null)[] }
   // Capa fantasma `y` con el corte en X/Z `slice`, sin sombra suave (null = ninguna).
-  | { type: 'ghost'; gen: number; y: number | null; slice: SliceRange; geo: (RawBuffers | null)[] }
+  | { type: 'ghost'; gen: number; y: number | null; slice: SliceRange; geo: (MeshBuffers | null)[] }
   // Sin nada pendiente para (gen, seq).
   | { type: 'done'; gen: number; seq: number; truncated: boolean; fastLeaves: boolean; fancyLeavesFit: boolean }
 
@@ -138,7 +149,7 @@ const now = () => (typeof performance !== 'undefined' ? performance.now() : Date
 const copySlice = (s: SliceRange): SliceRange => ({ x: [s.x[0], s.x[1]], y: [s.y[0], s.y[1]], z: [s.z[0], s.z[1]] })
 
 export class ChunkMesher {
-  private model: MesherIn & { type: 'model' } | null = null
+  private model: Omit<MesherIn & { type: 'model' }, 'blocks'> & { blocks: BlockGrid } | null = null
   private cs = CHUNK_XZ
   private cy = CHUNK_Y
   private nx = 0; private ny = 0; private nz = 0; private n = 0
@@ -164,7 +175,7 @@ export class ChunkMesher {
   // Si la malla del trozo que tiene el visor lleva la luz de la exhibición.
   private meshedLit = new Uint8Array(0)
   // El visor ha salido de la exhibición: lo que se malle va sin su luz. prep.light
-  // se queda (1 B por celda) para volver sin rehacer la build.
+  // se queda para volver sin rehacer la build.
   private lightOff = false
   private shown = new Uint8Array(0)
   private quads = new Int32Array(0)
@@ -197,6 +208,8 @@ export class ChunkMesher {
     else this.setSlice(m.seq, m.slice)
   }
 
+  private get maxQuads(): number { return this.opts?.maxQuads ?? MAX_QUADS }
+
   private get lightOn(): boolean { return !!this.prep?.light && !this.lightOff }
 
   private setLight(seq: number, on: boolean): void {
@@ -220,7 +233,7 @@ export class ChunkMesher {
   }
 
   private setModel(m: MesherIn & { type: 'model' }): void {
-    this.model = m
+    this.model = { ...m, blocks: BlockGrid.revive(m.blocks) }
     if (m.chunk) { this.cs = m.chunk[0]; this.cy = m.chunk[1] }
     this.nx = Math.ceil(m.width / this.cs)
     this.ny = Math.ceil(m.height / this.cy)
@@ -391,7 +404,7 @@ export class ChunkMesher {
       if (!it) continue
       items.push(it)
       transfer.push(it.layers.buffer)
-      for (const g of it.geo) if (g) { transfer.push(...bufs(g)); bytes += g.pos.byteLength + g.uv.byteLength + g.col.byteLength + g.idx.byteLength + g.pal.byteLength + (g.lit?.byteLength ?? 0) }
+      for (const g of it.geo) if (g) { transfer.push(...bufs(g)); bytes += meshBytes(g) }
     }
     if (items.length) this.post({ type: 'chunks', gen: this.gen, fastLeaves: this.prep.fastLeaves, items }, transfer)
     if (this.capDirty || this.ghostDirty || this.nextDirty() >= 0) { this.schedule(); return }
@@ -403,7 +416,7 @@ export class ChunkMesher {
       for (let i = 0; i < this.n; i++) {
         const t = this.trunc[i]
         if (!t || this.meshedKey[i] === null) continue
-        for (let k = 0; k < 4; k++) if (t & (1 << k) && this.totals[k] < MAX_QUADS) { this.dirty[i] = 1; any = true; break }
+        for (let k = 0; k < 4; k++) if (t & (1 << k) && this.totals[k] < this.maxQuads) { this.dirty[i] = 1; any = true; break }
       }
       if (any) { this.cursor = 0; this.schedule(); return }
     }
@@ -435,7 +448,7 @@ export class ChunkMesher {
     const vis: SliceRange = { x: s.x, y: [0, m.height - 1], z: s.z }
     // El tope de quads (MAX_QUADS por capa de malla) es de toda la build: a este
     // trozo le toca lo que dejan los demás.
-    const limits = [0, 1, 2, 3].map((k) => MAX_QUADS - (this.totals[k] - this.quads[i * 4 + k]))
+    const limits = [0, 1, 2, 3].map((k) => this.maxQuads - (this.totals[k] - this.quads[i * 4 + k]))
     const light = this.lightOn
     const r = meshRegion(this.prep!, box, vis, { limits, scratch: this.scratch, light })
     this.meshedLit[i] = light ? 1 : 0
@@ -483,8 +496,8 @@ export class ChunkMesher {
 }
 
 // Búferes de una malla, para pasarlos al hilo principal sin copiarlos.
-function bufs(g: RawBuffers): ArrayBuffer[] {
-  const out = [g.pos.buffer, g.uv.buffer, g.col.buffer, g.idx.buffer, g.pal.buffer] as ArrayBuffer[]
+function bufs(g: MeshBuffers): ArrayBuffer[] {
+  const out = 'packed' in g ? [g.geo.buffer, g.col.buffer] as ArrayBuffer[] : [g.pos.buffer, g.uv.buffer, g.col.buffer, g.idx.buffer, g.pal.buffer] as ArrayBuffer[]
   if (g.lit) out.push(g.lit.buffer as ArrayBuffer)
   return out
 }

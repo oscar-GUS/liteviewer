@@ -3,6 +3,7 @@
 // de qué formato vino.
 
 import type { NbtCompound, NbtValue } from './nbt'
+import type { BlockGrid } from './blockGrid'
 
 /** Un ítem dentro de un contenedor. */
 export interface ContainerItem {
@@ -171,7 +172,7 @@ function isPlayerHeadName(name: string): boolean {
  */
 export function expandSkullPalette(
   skullTex: Map<number, string>,
-  blocks: Uint16Array,
+  blocks: BlockGrid,
   palette: BlockState[],
 ): Map<string, string> | undefined {
   if (!skullTex.size) return undefined
@@ -179,7 +180,7 @@ export function expandSkullPalette(
   const hashToKey = new Map<string, string>()    // hash -> key (dedupe skins)
   const synthToIndex = new Map<string, number>() // "gi0#key" -> índice paleta
   for (const [cell, hash] of skullTex) {
-    const gi0 = blocks[cell]
+    const gi0 = blocks.at(cell)
     const bs0 = palette[gi0]
     if (!bs0 || !isPlayerHeadName(bs0.name)) continue
     let key = hashToKey.get(hash)
@@ -187,7 +188,7 @@ export function expandSkullPalette(
     const sk = gi0 + '#' + key
     let gi = synthToIndex.get(sk)
     if (gi === undefined) { gi = palette.length; palette.push({ ...bs0, skin: key }); synthToIndex.set(sk, gi) }
-    blocks[cell] = gi
+    blocks.setAt(cell, gi)
   }
   return skins.size ? skins : undefined
 }
@@ -223,11 +224,11 @@ export interface SchematicModel {
   /** Paleta: índice -> block state. */
   palette: BlockState[]
   /**
-   * width*height*length índices de paleta, en orden canónico
-   * idx = (y * length + z) * width + x.
+   * width*height*length índices de paleta, por secciones (ver blockGrid.ts). El
+   * índice canónico de una celda es idx = (y * length + z) * width + x.
    * Las celdas vacías referencian una entrada de paleta de aire.
    */
-  blocks: Uint16Array
+  blocks: BlockGrid
   /** Número de bloques no-aire. */
   totalBlocks: number
   source: 'litematic' | 'schem'

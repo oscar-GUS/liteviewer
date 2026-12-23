@@ -874,7 +874,8 @@ ${GLSL_WAVES}`)
   sway *= smoothstep(0.08, 0.35, distance(wp, cameraPosition));
   sway = clamp(sway, vec3(-0.0625), vec3(0.0625));
   if (sway.x != sway.x || sway.z != sway.z) sway = vec3(0.0);
-  transformed += sway;
+  // En las unidades de la malla (las compactas van escaladas, ver placeGeo).
+  transformed += sway / length(modelMatrix[0].xyz);
 #endif
 }
 vScPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`)

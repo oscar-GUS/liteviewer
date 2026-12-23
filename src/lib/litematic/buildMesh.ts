@@ -21,7 +21,7 @@ import { getFaceInfo, blockTint, WATER } from './blockTextures'
 import type { UVRect } from './atlas'
 import { BakedElement, ResolvedPart } from './models'
 import { EntityAtlas, LocalQuad, isBlockEntity, buildBlockEntity } from './blockEntities'
-import { computeLight, LightPalette } from './blockLight'
+import { LightField, LightPalette } from './blockLight'
 
 /** Hojas detalladas (con huecos, como "Gráficos: Detallados") o rápidas (opacas). */
 export type LeavesMode = 'auto' | 'fancy' | 'fast'
@@ -37,6 +37,13 @@ export interface MeshOptions {
    * qué es cada cara (hojas, plantas, agua, lava). Sin ella, la malla de siempre.
    */
   light?: boolean
+  /**
+   * Malla compacta (PackedBuffers): 64 bytes por quad en vez de 117, y sin copia en
+   * JS tras subirla. Es la del visor; la miniatura del catálogo sigue con la de antes.
+   */
+  compact?: boolean
+  /** Tope de quads por capa de malla en toda la build (por defecto MAX_QUADS). */
+  maxQuads?: number
 }
 
 // Último byte de RawBuffers.lit: qué es la cara, para el sombreado de la exhibición
@@ -92,7 +99,7 @@ export interface IModelDB {
 export interface RawBuffers {
   pos: Float32Array
   uv: Float32Array
-  col: Uint8Array          // color de vértice normalizado 0-255 (los emisivos >1 saturan, que es lo deseado)
+  col: Uint8Array          // color de vértice normalizado 0-255 (los emisivos >1 saturan, que es lo deseado); con compact, 4 bytes por vértice
   idx: Uint16Array | Uint32Array
   /**
    * Entrada de paleta del bloque de cada vértice (PAL_NONE en el agua de los
@@ -107,6 +114,31 @@ export interface RawBuffers {
    */
   lit?: Uint8Array
 }
+
+/**
+ * La malla compacta: 16 bytes por vértice, y los índices no viajan (son siempre
+ * 0,1,2,0,2,3 y valen para todas las mallas).
+ */
+export interface PackedBuffers {
+  packed: true
+  quads: number
+  /** Dónde queda el (0, 0, 0) de sus posiciones, en las coordenadas de la malla. */
+  origin: [number, number, number]
+  /** 6 por vértice: x, y, z (en 1/PACK_STEPS de bloque), entrada de paleta, u, v (de 0 a 65535). */
+  geo: Uint16Array
+  /** 4 por vértice: color y un byte a 255 (en D3D11 los atributos de 3 bytes se copian a 4). */
+  col: Uint8Array
+  lit?: Uint8Array
+}
+
+// Pasos por bloque de las posiciones compactas. Múltiplo de 16, para que los modelos
+// alineados a píxeles caigan exactos y no se abran rendijas, y lo bastante fino para
+// lo que el agua se mete en su celda (FLUID_INSET, 1/1000 de bloque).
+export const PACK_STEPS = 896
+// Lo que un modelo puede asomar de su celda, en bloques. 65535 / 896 = 73,1 bloques:
+// un trozo de 64 y algo más de 4 por cada lado.
+const PACK_MARGIN = 4
+const PACK_MAX = 64
 
 /** Vértices que no son de ningún material (el agua que se añade a un bloque anegado). */
 export const PAL_NONE = 0xffff
@@ -424,16 +456,14 @@ function quadAO(pos: number[], d: number): QuadAO {
 }
 
 // Hojas de todo el volumen (no del corte, para que 'auto' no cambie al cortar), y
-// solo si la paleta tiene alguna: sin hojas no se recorre nada. Recorrerlo cuesta
-// ~1 ns por celda (unos 50 ms en XL).
+// solo si la paleta tiene alguna: sin hojas no se recorre nada.
 function countLeaves(m: ModelInput): number {
   const flag = new Uint8Array(m.palette.length)
   let any = false
   m.palette.forEach((bs, i) => { if (bs && isLeaves(baseName(bs.name))) { flag[i] = 1; any = true } })
   if (!any) return 0
-  const n = Math.min(m.blocks.length, m.width * m.height * m.length)
   let count = 0
-  for (let i = 0; i < n; i++) count += flag[m.blocks[i]]
+  m.blocks.counts(flag.length).forEach((n, i) => { if (flag[i]) count += n })
   return count
 }
 function decideFastLeaves(leaves: number, mode: LeavesMode): boolean {
@@ -530,7 +560,9 @@ export interface MeshPrep {
   /** Celdas que dan luz (índice de celda), en el orden del mallado (y, z, x). */
   emitters: Uint32Array
   /** Con MeshOptions.light: la luz de cada celda (cielo << 4 | bloque, ver blockLight.ts). */
-  light: Uint8Array | null
+  light: LightField | null
+  /** Con MeshOptions.compact: las mallas salen como PackedBuffers. */
+  compact: boolean
   /** Por entrada de paleta, con luz: no deja pasar la luz (no se promedia en los vértices). */
   lightOpq: Uint8Array | null
 }
@@ -593,29 +625,33 @@ export function prepareMesh(
     leafPal[i] = isLeaves(b) ? 1 : 0
   })
   const emitters = findEmitters(model, pal)
-  let light: Uint8Array | null = null, lightOpq: Uint8Array | null = null
+  let light: LightField | null = null, lightOpq: Uint8Array | null = null
   if (opts?.light) {
     const lp = lightPalette(palette, pal)
-    light = computeLight(model.width, model.height, model.length, model.blocks, lp, emitters)
+    light = new LightField(model.blocks, lp)
     lightOpq = lp.opaque
   }
-  return { model, atlas, pal, occPal, aoOcc, cullGroup, swayPal, leafPal, useAO, fastLeaves, leafCount, emitters, light, lightOpq }
+  return { model, atlas, pal, occPal, aoOcc, cullGroup, swayPal, leafPal, useAO, fastLeaves, leafCount, emitters, light, lightOpq, compact: !!opts?.compact }
 }
 
 // Celdas con luz de todo el volumen, solo si alguna entrada de la paleta la da:
 // casi ninguna build tiene tantas como para que importe, y sin ellas no se
-// recorre nada. Mismo coste que countLeaves (~1 ns por celda).
+// recorre nada (y con ellas, solo las secciones que tienen alguna).
 function findEmitters(m: ModelInput, pal: PalRender[]): Uint32Array {
   const flag = new Uint8Array(pal.length)
   let any = false
   pal.forEach((p, i) => { if (p.light && !p.air) { flag[i] = 1; any = true } })
   if (!any) return new Uint32Array(0)
-  const n = Math.min(m.blocks.length, m.width * m.height * m.length)
-  let count = 0
-  for (let i = 0; i < n; i++) count += flag[m.blocks[i]]
-  const out = new Uint32Array(count)
-  for (let i = 0, j = 0; i < n && j < count; i++) if (flag[m.blocks[i]]) out[j++] = i
-  return out
+  const { width: W, height: H, length: L } = m
+  const cells: number[] = []
+  m.blocks.eachWith(flag, (c, x0, y0, z0) => {
+    for (let i = 0; i < 4096; i++) {
+      if (!flag[c[i]]) continue
+      const x = x0 + (i & 15), y = y0 + (i >> 8), z = z0 + ((i >> 4) & 15)
+      if (x < W && y < H && z < L) cells.push((y * L + z) * W + x)
+    }
+  })
+  return Uint32Array.from(cells).sort()
 }
 
 /**
@@ -635,7 +671,7 @@ export function lightsFor(prep: MeshPrep, slice?: SliceRange): LightSample[] {
     const cell = prep.emitters[i]
     const x = cell % width, z = Math.floor(cell / width) % length, y = Math.floor(cell / WL)
     if (slice && (x < slice.x[0] || x > slice.x[1] || y < slice.y[0] || y > slice.y[1] || z < slice.z[0] || z > slice.z[1])) continue
-    const light = prep.pal[blocks[cell]].light!
+    const light = prep.pal[blocks.at(cell)].light!
     const key = (((x / lb) | 0) * 1024 + ((y / lb) | 0)) * 1024 + ((z / lb) | 0)
     let e = buckets.get(key)
     if (!e) { e = { sx: 0, sy: 0, sz: 0, n: 0, lvl: 0, r: 0, g: 0, b: 0 }; buckets.set(key, e) }
@@ -672,12 +708,13 @@ export function buildMeshRaw(
 ): RawGeometries {
   const prep = prepareMesh(model, atlas, db, entityAtlas, opts)
   const s: SliceRange = slice ?? { x: [0, model.width - 1], y: [0, model.height - 1], z: [0, model.length - 1] }
-  const r = meshRegion(prep, s, s)
+  const r = meshRegion({ ...prep, compact: false }, s, s)
+  const geo = r.geo as (RawBuffers | null)[]
   return {
-    opaque: r.geo[0],
-    transparent: r.geo[1],
-    entity: r.geo[2],
-    emissive: r.geo[3],
+    opaque: geo[0],
+    transparent: geo[1],
+    entity: geo[2],
+    emissive: geo[3],
     lights: lightsFor(prep, s),
     truncated: r.truncated,
     fastLeaves: prep.fastLeaves,
@@ -703,7 +740,7 @@ export interface RegionOptions {
 
 export interface RegionMesh {
   /** opaco, translúcido, entidades y emisivo (MESH_KINDS); null si no hay nada. */
-  geo: (RawBuffers | null)[]
+  geo: (RawBuffers | PackedBuffers | null)[]
   /**
    * Quad donde empieza cada capa en Y, por capa de malla: para la k-ésima,
    * layers[k * (n + 1) + i] con i = 0..n (n capas; la última entrada es el total).
@@ -718,6 +755,9 @@ export interface RegionMesh {
 /** Constructores que se reutilizan entre llamadas a meshRegion (en el worker, entre trozos). */
 export class MeshScratch {
   readonly b = [new Builder(4096), new Builder(4096), new Builder(4096), new Builder(4096)]
+  /** Ventana de celdas y de luz de meshRegion. */
+  cells = new Uint16Array(0)
+  light = new Uint8Array(0)
 }
 
 /**
@@ -738,7 +778,6 @@ export function meshRegion(prep: MeshPrep, box: SliceRange, vis: SliceRange, ro?
   for (let k = 0; k < 4; k++) bs[k].reset(ro?.limits?.[k] ?? MAX_QUADS)
   const [solid, trans, entity, emissive] = bs
   const cx = width / 2, cy = height / 2, cz = length / 2
-  const at = (x: number, y: number, z: number) => blocks[(y * length + z) * width + x]
 
   const xMin = Math.max(0, box.x[0]), xMax = Math.min(width - 1, box.x[1])
   const zMin = Math.max(0, box.z[0]), zMax = Math.min(length - 1, box.z[1])
@@ -746,6 +785,12 @@ export function meshRegion(prep: MeshPrep, box: SliceRange, vis: SliceRange, ro?
   if (ro?.layers) { for (const y of ro.layers) if (y >= 0 && y < height) ys.push(y) }
   else for (let y = Math.max(0, box.y[0]); y <= Math.min(height - 1, box.y[1]); y++) ys.push(y)
   const nl = ys.length
+  if (prep.compact) {
+    // La tapa y la capa fantasma de una build ancha no caben en 16 bits: van en
+    // coma flotante, pero con el color de 4 bytes (así usan el mismo programa).
+    const small = xMax - xMin < PACK_MAX && zMax - zMin < PACK_MAX && nl > 0 && ys[nl - 1] - ys[0] < PACK_MAX
+    for (const b of bs) b.compact(small ? [xMin - cx - PACK_MARGIN, ys[0] - cy - PACK_MARGIN, zMin - cz - PACK_MARGIN] : null)
+  }
   const layerStart = new Uint32Array(4 * (nl + 1))
   // Lo visible: dentro del volumen y del corte. Un vecino fuera del corte ni tapa
   // caras ni da sombra (así se ve la cara cortada, y sin sombra de lo que no está).
@@ -757,6 +802,28 @@ export function meshRegion(prep: MeshPrep, box: SliceRange, vis: SliceRange, ro?
   // sello `gen`, así cada vecino se mira una vez aunque lo usen varias caras) y
   // brillo de las 4 esquinas por dirección y capa (12 combinaciones, también por celda).
   let gen = 0, curX = 0, curY = 0, curZ = 0
+
+  // Ventana de celdas en plano: la caja con un bloque más por cada lado (hasta donde
+  // miran las caras, la sombra suave, el agua y la luz) y las capas en curso. Leer un
+  // vecino es así sumar un desplazamiento, sin buscar su sección en la rejilla.
+  const bx0 = Math.max(0, xMin - 1), bx1 = Math.min(width - 1, xMax + 1)
+  const bz0 = Math.max(0, zMin - 1), bz1 = Math.min(length - 1, zMax + 1)
+  const sX = bx1 - bx0 + 1, sY = sX * (bz1 - bz0 + 1)
+  const wantLight = !!prep.light && (ro?.light ?? true)
+  let by0 = 0, by1 = -1
+  let win = ro?.scratch?.cells ?? new Uint16Array(0), lwin = ro?.scratch?.light ?? new Uint8Array(0)
+  const loadWindow = (y: number): void => {
+    if (Math.max(0, y - 1) >= by0 && Math.min(height - 1, y + 1) <= by1) return
+    by0 = Math.max(0, y - 1)
+    by1 = Math.min(height - 1, ro?.layers ? y + 1 : Math.min(ys[nl - 1], y | 15) + 1)
+    const n = sY * (by1 - by0 + 1)
+    if (win.length < n) { win = new Uint16Array(n); if (ro?.scratch) ro.scratch.cells = win }
+    blocks.readBox(bx0, by0, bz0, bx1, by1, bz1, win, 0, sX, sY)
+    if (!wantLight) return
+    if (lwin.length < n) { lwin = new Uint8Array(n); if (ro?.scratch) ro.scratch.light = lwin }
+    prep.light!.readBox(bx0, by0, bz0, bx1, by1, bz1, lwin, 0, sX, sY)
+  }
+  const at = (x: number, y: number, z: number) => win[(y - by0) * sY + (z - bz0) * sX + (x - bx0)]
   const nbGen = new Uint32Array(27), nbVal = new Uint8Array(27)
   const cornerGen = new Uint32Array(12), cornerVal = new Float32Array(48)
   const vf = new Float32Array(4)   // factor de sombra de los 4 vértices del quad en curso
@@ -765,7 +832,7 @@ export function meshRegion(prep: MeshPrep, box: SliceRange, vis: SliceRange, ro?
     nbGen[k] = gen
     const nx = curX + NB_DX[k], ny = curY + NB_DY[k], nz = curZ + NB_DZ[k]
     const v = nx >= vx0 && nx <= vx1 && ny >= vy0 && ny <= vy1 && nz >= vz0 && nz <= vz1
-      ? aoOcc[blocks[(ny * length + nz) * width + nx]] : 0
+      ? aoOcc[at(nx, ny, nz)] : 0
     nbVal[k] = v
     return v
   }
@@ -791,8 +858,8 @@ export function meshRegion(prep: MeshPrep, box: SliceRange, vis: SliceRange, ro?
   // delante, los dos lados y la diagonal si algún lado la deja ver), sin las
   // macizas. Es el smooth lighting de vanilla. Fuera del volumen o del corte, cielo
   // abierto: así la cara que deja al aire un corte sale con luz de cielo.
-  const lightOn = !!prep.light && (ro?.light ?? true)
-  const lgt = prep.light, lopq = prep.lightOpq
+  const lightOn = wantLight
+  const lopq = prep.lightOpq
   const lgGen = new Uint32Array(27), lgVal = new Int16Array(27)
   const lcGen = new Uint32Array(12), lcSky = new Float32Array(48), lcBlk = new Float32Array(48)
   const lb = new Uint8Array(16)   // lit de los 4 vértices del quad en curso
@@ -803,8 +870,8 @@ export function meshRegion(prep: MeshPrep, box: SliceRange, vis: SliceRange, ro?
     const nx = curX + NB_DX[k], ny = curY + NB_DY[k], nz = curZ + NB_DZ[k]
     let v = OPEN
     if (nx >= vx0 && nx <= vx1 && ny >= vy0 && ny <= vy1 && nz >= vz0 && nz <= vz1) {
-      const c = (ny * length + nz) * width + nx
-      v = lopq![blocks[c]] ? -1 : lgt![c]
+      const c = (ny - by0) * sY + (nz - bz0) * sX + (nx - bx0)
+      v = lopq![win[c]] ? -1 : lwin[c]
     }
     lgVal[k] = v
     return v
@@ -860,7 +927,9 @@ export function meshRegion(prep: MeshPrep, box: SliceRange, vis: SliceRange, ro?
       const x = Math.floor(px + (i & 1 ? 1e-3 : -1e-3)), y = Math.floor(py + (i & 2 ? 1e-3 : -1e-3)), z = Math.floor(pz + (i & 4 ? 1e-3 : -1e-3))
       if (x < vx0 || x > vx1 || z < vz0 || z > vz1) return true
       if (y < vy0 || y > vy1) continue
-      if (swayPal[at(x, y, z)] === 0) return true
+      // Un modelo puede asomar más de un bloque: eso ya queda fuera de la ventana.
+      const inside = x >= bx0 && x <= bx1 && y >= by0 && y <= by1 && z >= bz0 && z <= bz1
+      if (swayPal[inside ? at(x, y, z) : blocks.get(x, y, z)] === 0) return true
     }
     return false
   }
@@ -893,12 +962,29 @@ export function meshRegion(prep: MeshPrep, box: SliceRange, vis: SliceRange, ro?
     }
   }
 
+  // Secciones de la fila en curso que son enteras de aire: se saltan de golpe.
+  const ex0 = xMin >> 4, ez0 = zMin >> 4, enx = (xMax >> 4) - ex0 + 1, enz = (zMax >> 4) - ez0 + 1
+  const empty = new Uint8Array(Math.max(0, enx * enz))
+  let emptyRow = -1
+  const markEmpty = (y: number): void => {
+    if (y >> 4 === emptyRow) return
+    emptyRow = y >> 4
+    for (let iz = 0; iz < enz; iz++) for (let ix = 0; ix < enx; ix++) {
+      const u = blocks.uniform((emptyRow * blocks.sz + ez0 + iz) * blocks.sx + ex0 + ix)
+      empty[iz * enx + ix] = u >= 0 && pal[u].air ? 1 : 0
+    }
+  }
+
   for (let li = 0; li < nl; li++) {
     const y = ys[li]
+    loadWindow(y)
+    markEmpty(y)
     layerStart[li] = solid.quads; layerStart[nl + 1 + li] = trans.quads
     layerStart[2 * (nl + 1) + li] = entity.quads; layerStart[3 * (nl + 1) + li] = emissive.quads
     for (let z = zMin; z <= zMax; z++) {
+      const er = ((z >> 4) - ez0) * enx
       for (let x = xMin; x <= xMax; x++) {
+        if (empty[er + (x >> 4) - ex0]) { x |= 15; continue }
         const pi = at(x, y, z)
         const p = pal[pi]
         if (p.air) continue
@@ -1522,6 +1608,13 @@ export const MAX_QUADS = 8_000_000
 // 0-1(+) -> byte 0-255 con saturación (emisivos >1 quedan a 255, que es lo correcto).
 function toByte(v: number): number { return v <= 0 ? 0 : v >= 1 ? 255 : (v * 255 + 0.5) | 0 }
 
+const u16 = (v: number): number => (v < 0 ? 0 : v > 65535 ? 65535 : v)
+function toRgba(c: Uint8Array, n: number): Uint8Array {
+  const out = new Uint8Array(n * 4)
+  for (let i = 0; i < n; i++) { out[i * 4] = c[i * 3]; out[i * 4 + 1] = c[i * 3 + 1]; out[i * 4 + 2] = c[i * 3 + 2]; out[i * 4 + 3] = 255 }
+  return out
+}
+
 class Builder {
   private posBuf: Float32Array
   private uvBuf: Float32Array
@@ -1532,6 +1625,13 @@ class Builder {
   // así la malla de siempre no gasta ni un byte en ella.
   private litBuf: Uint8Array | null = null
   private hasLit = false
+  // Malla compacta (PackedBuffers): origen de las posiciones, o null si va en coma
+  // flotante. rgba: color de 4 bytes también en esa.
+  private org: [number, number, number] | null = null
+  private rgba = false
+  private pk16 = new Uint16Array(0)
+  private pk8 = new Uint8Array(0)
+  private pk32 = new Uint32Array(0)
   private vc = 0
   private qc = 0
   private cap: number
@@ -1560,6 +1660,21 @@ class Builder {
     this.truncated = false
     this.hasLit = false
     this.limit = Math.max(0, limit)
+    this.org = null
+    this.rgba = false
+  }
+
+  /** Después de reset(): malla compacta desde `org` (null: en coma flotante). */
+  compact(org: [number, number, number] | null): void {
+    this.org = org
+    this.rgba = true
+    if (org && this.pk16.length < this.cap * 24) this.growPacked()
+  }
+
+  private growPacked(): void {
+    const a = new Uint16Array(this.cap * 24); a.set(this.pk16); this.pk16 = a
+    const c = new Uint32Array(this.cap * 4); c.set(this.pk32); this.pk32 = c
+    this.pk8 = new Uint8Array(c.buffer)
   }
 
   private grow(): void {
@@ -1571,6 +1686,7 @@ class Builder {
     const q = new Uint16Array(newCap * 4);   q.set(this.palBuf); this.palBuf = q
     if (this.litBuf) { const l = new Uint8Array(newCap * 16); l.set(this.litBuf); this.litBuf = l }
     this.cap = newCap
+    if (this.org) this.growPacked()
   }
 
   // ao: factor de sombra suave de cada uno de los 4 vértices, o null (color plano).
@@ -1579,6 +1695,7 @@ class Builder {
     if (this.truncated) return
     if (this.qc >= this.limit) { this.truncated = true; return }
     if (this.qc >= this.cap) this.grow()
+    if (this.org) { this.addPacked(q, ox, oy, oz, ao, lit); return }
     const base = this.vc
     const pi = this.qc * 12, ui = this.qc * 8, ci = this.qc * 12, ii = this.qc * 6
     this.palBuf.fill(this.pal, this.qc * 4, this.qc * 4 + 4)
@@ -1624,17 +1741,58 @@ class Builder {
     this.qc++
   }
 
-  raw(): RawBuffers | null {
+  // Lo mismo que add() en 16 bytes por vértice. El quad se parte por la otra diagonal
+  // girando sus vértices y no sus índices, que son los mismos en todas las mallas.
+  private addPacked(q: MeshQuad, ox: number, oy: number, oz: number, ao: Float32Array | null, lit: Uint8Array | null): void {
+    const o = this.org!, p = this.pk16, c = this.pk32
+    const turn = ao && ao[0] + ao[2] > ao[1] + ao[3] ? 1 : 0
+    const at = this.qc * 24, ac = this.qc * 4
+    const dx = (ox - o[0]) * PACK_STEPS + 0.5, dy = (oy - o[1]) * PACK_STEPS + 0.5, dz = (oz - o[2]) * PACK_STEPS + 0.5
+    const { pos, uv } = q
+    // Las UV se redondean hacia dentro del quad: nunca cogen el téxel de al lado.
+    const um = (uv[0] + uv[2] + uv[4] + uv[6]) / 4, vm = (uv[1] + uv[3] + uv[5] + uv[7]) / 4
+    const { r, g, b } = q
+    const flat = ao ? 0 : (toByte(r) | (toByte(g) << 8) | (toByte(b) << 16) | 0xff000000) >>> 0
+    for (let j = 0; j < 4; j++) {
+      const k = (j + turn) & 3, w = at + j * 6
+      p[w] = u16(pos[k * 3] * PACK_STEPS + dx)
+      p[w + 1] = u16(pos[k * 3 + 1] * PACK_STEPS + dy)
+      p[w + 2] = u16(pos[k * 3 + 2] * PACK_STEPS + dz)
+      p[w + 3] = this.pal
+      const u = uv[k * 2], v = uv[k * 2 + 1]
+      p[w + 4] = u > um ? u * 65535 + 1e-4 : Math.ceil(u * 65535 - 1e-4)
+      p[w + 5] = v > vm ? v * 65535 + 1e-4 : Math.ceil(v * 65535 - 1e-4)
+      if (ao) {
+        const f = ao[k] * 255
+        c[ac + j] = (((r * f + 0.5) | 0) & 255 | ((((g * f + 0.5) | 0) & 255) << 8) | ((((b * f + 0.5) | 0) & 255) << 16) | 0xff000000) >>> 0
+      } else c[ac + j] = flat
+    }
+    if (lit) {
+      if (!this.litBuf) this.litBuf = new Uint8Array(this.cap * 16)
+      const l = this.litBuf, al = this.qc * 16
+      for (let j = 0; j < 4; j++) {
+        const k = ((j + turn) & 3) * 4
+        l[al + j * 4] = lit[k]; l[al + j * 4 + 1] = lit[k + 1]; l[al + j * 4 + 2] = lit[k + 2]; l[al + j * 4 + 3] = lit[k + 3]
+      }
+      this.hasLit = true
+    }
+    this.vc += 4
+    this.qc++
+  }
+
+  raw(): RawBuffers | PackedBuffers | null {
     if (this.qc === 0) return null
+    const lit = this.hasLit && this.litBuf ? this.litBuf.slice(0, this.qc * 16) : undefined
+    if (this.org) return { packed: true, quads: this.qc, origin: this.org, geo: this.pk16.slice(0, this.qc * 24), col: this.pk8.slice(0, this.qc * 16), lit }
     return {
       pos: this.posBuf.slice(0, this.qc * 12),
       uv:  this.uvBuf.slice(0, this.qc * 8),
-      col: this.colBuf.slice(0, this.qc * 12),
+      col: this.rgba ? toRgba(this.colBuf, this.qc * 4) : this.colBuf.slice(0, this.qc * 12),
       idx: this.vc > 65535
         ? this.idxBuf.slice(0, this.qc * 6)
         : new Uint16Array(this.idxBuf.subarray(0, this.qc * 6)),
       pal: this.palBuf.slice(0, this.qc * 4),
-      lit: this.hasLit && this.litBuf ? this.litBuf.slice(0, this.qc * 16) : undefined,
+      lit,
     }
   }
 }

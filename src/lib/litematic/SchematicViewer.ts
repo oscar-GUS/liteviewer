@@ -16,8 +16,8 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { SchematicModel, BlockState, isAir } from './types'
 import { baseName } from './blockColors'
 import { getFaceInfo, GRASS } from './blockTextures'
-import { RawBuffers, SliceRange, LeavesMode, MeshOptions, LK_NOSHADE, movesInShowcase } from './buildMesh'
-import { ChunkMesher, ChunkOut, MesherIn, MesherOut, CHUNK_XZ, CHUNK_Y, capLayers } from './chunkMesher'
+import { SliceRange, PACK_STEPS, LeavesMode, MeshOptions, LK_NOSHADE, movesInShowcase } from './buildMesh'
+import { ChunkMesher, ChunkOut, MeshBuffers, MesherIn, MesherOut, CHUNK_XZ, CHUNK_Y, capLayers, meshBytes } from './chunkMesher'
 import { Atlas, AtlasData, strideOf } from './atlas'
 import { ModelDB, ModelsData } from './models'
 import { EntityAtlas, EntityManifest, makeEntityAtlas, buildMinecart, buildArmorStand, buildBoat, buildMob, MobModels } from './blockEntities'
@@ -155,17 +155,20 @@ function lookQuat(dir: THREE.Vector3, up: THREE.Vector3): THREE.Quaternion {
 function lowestLayer(m: SchematicModel): number {
   const air = new Uint8Array(m.palette.length)
   m.palette.forEach((p, i) => { air[i] = !p || isAir(p.name) ? 1 : 0 })
-  const WL = m.width * m.length
-  for (let y = 0; y < m.height; y++) {
-    const o = y * WL
-    for (let i = 0; i < WL; i++) if (!air[m.blocks[o + i]]) return y
-  }
-  return 0
+  return m.blocks.layerRange(air)[0]
 }
 
 function reducedMotion(): boolean {
   return typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches
 }
+
+// Tope de quads por capa de malla en el visor. Space Valkyria, el schematic más grande
+// que se ha probado (11,4 M de bloques), son 29,7 M entre las cuatro.
+const MAX_QUADS_VIEWER = 64_000_000
+
+// Tras subir un búfer: fuera la copia de JS.
+function dropArray(this: unknown): void { (this as { array: ArrayLike<number> }).array = NO_DATA }
+const NO_DATA = new Uint8Array(0)
 
 export class SchematicViewer {
   private canvas: HTMLCanvasElement
@@ -180,6 +183,12 @@ export class SchematicViewer {
   private entityMat: THREE.MeshBasicMaterial
   // Malla de bloques por trozos (ver chunkMesher.ts) y tapa del corte en Y.
   private chunkRoot = new THREE.Group()
+  // Mallas compactas (buildMesh, PackedBuffers) y sin copia en JS tras subirlas. Las
+  // miniaturas no: captureIso las pinta en otro contexto y salen como siempre.
+  private compact = true
+  // Índices de las mallas compactas: 0,1,2,0,2,3 para cada quad, iguales en todas, así
+  // que solo hay un búfer por tamaño (en vez de 24 bytes por quad en cada malla).
+  private quadIdx = new Map<number, THREE.BufferAttribute>()
   private chunks = new Map<number, ChunkRec>()
   private capMeshes: (THREE.Mesh | null)[] = [null, null, null, null, null]
 
@@ -496,9 +505,10 @@ export class SchematicViewer {
   private _hq = new THREE.Vector3()
   private _hu = new THREE.Vector3()
 
-  constructor(canvas: HTMLCanvasElement, opts?: { ao?: boolean }) {
+  constructor(canvas: HTMLCanvasElement, opts?: { ao?: boolean; capture?: boolean }) {
     THREE.ColorManagement.enabled = false
     this.ao = opts?.ao ?? true
+    this.compact = !opts?.capture
 
     this.canvas = canvas
     // Sin preserveDrawingBuffer para máximo rendimiento; captureIso usa un renderer temporal.
@@ -554,6 +564,7 @@ export class SchematicViewer {
     this.setupInput()
 
     document.addEventListener('visibilitychange', this.onVisibility)
+    canvas.addEventListener('webglcontextrestored', this.onContextRestored)
     if (typeof IntersectionObserver !== 'undefined') {
       this.io = new IntersectionObserver((entries) => {
         this.onScreen = entries[entries.length - 1].isIntersecting
@@ -1802,7 +1813,7 @@ export class SchematicViewer {
     let tCell = tEnter   // distancia a la que el rayo entra en la celda actual
     for (let i = 0; i <= W + H + L; i++) {
       if (cx >= sx[0] && cx <= sx[1] && cy >= sy[0] && cy <= sy[1] && cz >= sz[0] && cz <= sz[1]) {
-        const state = palette[blocks[(cy * L + cz) * W + cx]]
+        const state = palette[blocks.get(cx, cy, cz)]
         if (state && !isAir(state.name)) return { x: cx, y: cy, z: cz, state, point: ray.at(tCell, new THREE.Vector3()) }
       }
       if (tMaxX < tMaxY && tMaxX < tMaxZ) { cx += stepX; if (cx < 0 || cx >= W) break; tCell = tMaxX; tMaxX += tDeltaX }
@@ -1866,7 +1877,7 @@ export class SchematicViewer {
     }
 
     for (const [cell, sign] of model.signs) {
-      const bs = model.palette[model.blocks[cell]]
+      const bs = model.palette[model.blocks.at(cell)]
       if (!bs) continue
       const x = cell % W
       const z = Math.floor(cell / W) % L
@@ -2052,14 +2063,15 @@ export class SchematicViewer {
       const g = o.geo[k]
       let m = this.ghostMeshes[k]
       if (!g) {
-        if (m) { m.geometry.dispose(); this.chunkRoot.remove(m); this.ghostMeshes[k] = null }
+        if (m) { this.freeGeo(m.geometry); this.chunkRoot.remove(m); this.ghostMeshes[k] = null }
         continue
       }
       const geo = this.rawToGeo(g, [s.x[0], o.y, s.z[0], s.x[1], o.y, s.z[1]])
-      if (m) { m.geometry.dispose(); m.geometry = geo }
+      if (m) this.swapGeo(m, geo)
       else {
         m = new THREE.Mesh(geo, k === KIND_ENTITY ? this.ghostEntMat : this.ghostMat)
         m.matrixAutoUpdate = false
+        this.placeGeo(m)
         // Lo primero de lo transparente (todo lo opaco va antes): el agua o el
         // cristal de la capa de encima se mezclan sobre ella y no al revés.
         m.renderOrder = 0.25
@@ -2073,7 +2085,7 @@ export class SchematicViewer {
   private disposeGhost(): void {
     for (let k = 0; k < this.ghostMeshes.length; k++) {
       const m = this.ghostMeshes[k]
-      if (m) { m.geometry.dispose(); this.chunkRoot.remove(m); this.ghostMeshes[k] = null }
+      if (m) { this.freeGeo(m.geometry); this.chunkRoot.remove(m); this.ghostMeshes[k] = null }
     }
   }
 
@@ -2773,7 +2785,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     this.forEachMesh((m) => {
       if (!m.visible) return
       const g = m.geometry
-      const idx = g.index?.count ?? 0
+      const idx = (g.userData.quads as number) * 6
       n += (Math.min(g.drawRange.count, idx - g.drawRange.start) / 6) * 4
     })
     return n
@@ -2784,15 +2796,12 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     // Una vez cada búfer: las dos mallas de lo translúcido de la tapa los comparten.
     const seen = new Set<unknown>()
     let n = 0
-    const add = (a: THREE.BufferAttribute | THREE.InterleavedBufferAttribute | null) => {
-      if (!a || seen.has(a)) return
-      seen.add(a)
-      n += (a as THREE.BufferAttribute).array.byteLength
-    }
+    for (const a of this.quadIdx.values()) n += a.array.byteLength
     this.forEachMesh((m) => {
       const g = m.geometry
-      for (const a of Object.values(g.attributes)) add(a)
-      add(g.index)
+      if (seen.has(g.attributes.position)) return
+      seen.add(g.attributes.position)
+      n += g.userData.bytes as number
     })
     return n
   }
@@ -2822,6 +2831,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (this.deferredBuild) { clearTimeout(this.deferredBuild); this.deferredBuild = null }
     this.io?.disconnect()
     document.removeEventListener('visibilitychange', this.onVisibility)
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored)
     this.disposeEndPortal()
     this.disposeItemFrames()
     this.disposeMinecarts()
@@ -3370,12 +3380,12 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       const g = o.geo[k]
       let m = this.capMeshes[k]
       if (!g) {
-        if (m) { m.geometry.dispose(); this.chunkRoot.remove(m); this.capMeshes[k] = null }
+        if (m) { this.freeGeo(m.geometry); this.chunkRoot.remove(m); this.capMeshes[k] = null }
         continue
       }
       const s = o.slice, y0 = o.layers[0], y1 = o.layers[o.layers.length - 1]
       const geo = this.rawToGeo(g, [s.x[0], y0, s.z[0], s.x[1], y1, s.z[1]])
-      if (m) { m.geometry.dispose(); m.geometry = geo }
+      if (m) this.swapGeo(m, geo)
       else { m = this.makeMesh(geo, k); this.capMeshes[k] = m }
     }
     this.splitCapTrans(o)
@@ -3407,7 +3417,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const n = o.layers.length
     const base = KIND_TRANS * (n + 1), mid = n > 1 ? o.starts[base + 1] : 0, end = o.starts[base + n]
     if (!t || mid === 0) {
-      if (lo) { lo.geometry.dispose(); this.chunkRoot.remove(lo); this.capMeshes[CAP_TRANS_LO] = null }
+      if (lo) { this.freeGeo(lo.geometry); this.chunkRoot.remove(lo); this.capMeshes[CAP_TRANS_LO] = null }
       // Una sola capa con algo: la de arriba si hay corte por arriba.
       if (t) t.renderOrder = n > 1 || o.slice.y[1] < this.model!.height - 1 ? 2 : 0.5
       return
@@ -3422,7 +3432,8 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     gl.boundingBox = g.boundingBox!.clone()
     gl.boundingSphere = g.boundingSphere!.clone()
     // La geometría vieja comparte búferes con la de `t` de antes, ya soltada.
-    if (lo) { lo.geometry.dispose(); lo.geometry = gl }
+    gl.userData = { ...g.userData }
+    if (lo) this.swapGeo(lo, gl)
     else { lo = this.makeMesh(gl, KIND_TRANS); this.capMeshes[CAP_TRANS_LO] = lo }
     lo.renderOrder = 0.5
   }
@@ -3466,12 +3477,12 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       const g = it.geo[k]
       let m = rec.meshes[k]
       if (!g) {
-        if (m) { m.geometry.dispose(); this.chunkRoot.remove(m); rec.meshes[k] = null }
+        if (m) { this.freeGeo(m.geometry); this.chunkRoot.remove(m); rec.meshes[k] = null }
         continue
       }
-      bytes += g.pos.byteLength + g.uv.byteLength + g.col.byteLength + g.idx.byteLength + (g.lit?.byteLength ?? 0)
+      bytes += meshBytes(g)
       const geo = this.rawToGeo(g, it.box)
-      if (m) { m.geometry.dispose(); m.geometry = geo }
+      if (m) this.swapGeo(m, geo)
       else { m = this.makeMesh(geo, k); rec.meshes[k] = m }
     }
     this.placeChunk(rec)
@@ -3488,6 +3499,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const m = new THREE.Mesh(geo, this.kindMat(kind))
     m.renderOrder = kind === KIND_TRANS ? 1 : 0
     m.matrixAutoUpdate = false
+    this.placeGeo(m)
     this.chunkRoot.add(m)
     return m
   }
@@ -3499,25 +3511,96 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     return this.matFor(kind === KIND_TRANS ? 'trans' : kind === KIND_ENTITY ? 'entity' : 'opaque')
   }
 
+  // El navegador ha perdido el contexto (el driver se reinicia, falta memoria...) y lo
+  // devuelve vacío. three vuelve a subir lo que tenga su copia en JS; las mallas de
+  // bloques no la guardan (ver dropArray), así que se mallan otra vez.
+  private onContextRestored = (): void => {
+    if (this.disposed || !this.model || !this.compact) return
+    const y = this.ghostY
+    this.disposeGhost()
+    this.ghostY = null
+    this.clearChunks()
+    this.rebuild()
+    if (y !== null) this.setGhostLayer(y)
+    this.scheduleRender()
+  }
+
+  // Las posiciones compactas van en pasos de 1/PACK_STEPS desde su origen: las lleva a
+  // su sitio la matriz de la malla.
+  private placeGeo(m: THREE.Mesh): void {
+    const o = m.geometry.userData.origin as [number, number, number] | undefined
+    if (o) m.matrix.makeScale(1 / PACK_STEPS, 1 / PACK_STEPS, 1 / PACK_STEPS).setPosition(o[0], o[1], o[2])
+    else m.matrix.identity()
+    m.matrixWorldNeedsUpdate = true
+  }
+
+  private swapGeo(m: THREE.Mesh, geo: THREE.BufferGeometry): void {
+    this.freeGeo(m.geometry)
+    m.geometry = geo
+    this.placeGeo(m)
+  }
+
+  // Suelta una malla de bloques. Sus índices, si es compacta, son de todas: three
+  // borraría su búfer con ella.
+  private freeGeo(g: THREE.BufferGeometry): void {
+    if (g.userData.origin) g.setIndex(null)
+    g.dispose()
+  }
+
+  private quadIndex(quads: number): THREE.BufferAttribute {
+    let n = 1024
+    while (n < quads) n *= 2
+    let a = this.quadIdx.get(n)
+    if (!a) {
+      const i = n * 4 > 65536 ? new Uint32Array(n * 6) : new Uint16Array(n * 6)
+      for (let q = 0, k = 0, v = 0; q < n; q++, v += 4) { i[k++] = v; i[k++] = v + 1; i[k++] = v + 2; i[k++] = v; i[k++] = v + 2; i[k++] = v + 3 }
+      a = new THREE.BufferAttribute(i, 1)
+      this.quadIdx.set(n, a)
+    }
+    return a
+  }
+
   // Sin copiar: los arrays vienen transferidos del worker y no los usa nadie más.
   // Antes se copiaban todos (Float32BufferAttribute hace new Float32Array): un
   // 13-18 % del tirón al subir la malla. La caja va a mano (celdas + 1 de margen
   // por los modelos que asoman): calcularla recorre todos los vértices.
-  private rawToGeo(b: RawBuffers, box: number[]): THREE.BufferGeometry {
+  private rawToGeo(b: MeshBuffers, box: number[]): THREE.BufferGeometry {
     const g = new THREE.BufferGeometry()
-    g.setAttribute('position', new THREE.BufferAttribute(b.pos, 3))
-    g.setAttribute('uv', new THREE.BufferAttribute(b.uv, 2))
-    g.setAttribute('color', new THREE.BufferAttribute(b.col, 3, true))
-    g.setAttribute('palIdx', new THREE.BufferAttribute(b.pal, 1))
+    if ('packed' in b) {
+      // position lleva 4 valores (el cuarto no se usa): los de 3 de 16 bits, ANGLE los
+      // convierte uno a uno en D3D11.
+      const ib = new THREE.InterleavedBuffer(b.geo, 6)
+      g.setAttribute('position', new THREE.InterleavedBufferAttribute(ib, 4, 0))
+      g.setAttribute('palIdx', new THREE.InterleavedBufferAttribute(ib, 1, 3))
+      g.setAttribute('uv', new THREE.InterleavedBufferAttribute(ib, 2, 4, true))
+      g.setAttribute('color', new THREE.BufferAttribute(b.col, 4, true))
+      g.setIndex(this.quadIndex(b.quads))
+      g.userData.origin = b.origin
+      ib.onUpload(dropArray)
+    } else {
+      g.setAttribute('position', new THREE.BufferAttribute(b.pos, 3))
+      g.setAttribute('uv', new THREE.BufferAttribute(b.uv, 2))
+      g.setAttribute('color', new THREE.BufferAttribute(b.col, b.col.length === b.pos.length ? 3 : 4, true))
+      g.setAttribute('palIdx', new THREE.BufferAttribute(b.pal, 1))
+      g.setIndex(new THREE.BufferAttribute(b.idx, 1))
+    }
     // Luz de la exhibición (solo si la malla se pidió con ella, ver MeshOptions.light).
     if (b.lit) g.setAttribute('lit', new THREE.BufferAttribute(b.lit, 4, true))
-    g.setIndex(new THREE.BufferAttribute(b.idx, 1))
+    g.userData.quads = 'packed' in b ? b.quads : b.idx.length / 6
+    g.userData.bytes = meshBytes(b)
+    // Ya en la GPU, la copia de JS sobra (la misma memoria otra vez).
+    if (this.compact) for (const a of Object.values(g.attributes)) if (a instanceof THREE.BufferAttribute) a.onUpload(dropArray)
     const m = this.model!
     const ox = m.width / 2, oy = m.height / 2, oz = m.length / 2
     g.boundingBox = new THREE.Box3(
       new THREE.Vector3(box[0] - ox - 1, box[1] - oy - 1, box[2] - oz - 1),
       new THREE.Vector3(box[3] + 1 - ox + 1, box[4] + 1 - oy + 1, box[5] + 1 - oz + 1),
     )
+    if ('packed' in b) {
+      const o = new THREE.Vector3(...b.origin)
+      g.boundingBox.min.sub(o).multiplyScalar(PACK_STEPS)
+      g.boundingBox.max.sub(o).multiplyScalar(PACK_STEPS)
+    }
     g.boundingSphere = g.boundingBox.getBoundingSphere(new THREE.Sphere())
     return g
   }
@@ -3554,13 +3637,13 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   }
 
   private disposeChunk(rec: ChunkRec): void {
-    for (const m of rec.meshes) if (m) { m.geometry.dispose(); this.chunkRoot.remove(m) }
+    for (const m of rec.meshes) if (m) { this.freeGeo(m.geometry); this.chunkRoot.remove(m) }
   }
 
   private disposeCap(): void {
     for (let k = 0; k < this.capMeshes.length; k++) {
       const m = this.capMeshes[k]
-      if (m) { m.geometry.dispose(); this.chunkRoot.remove(m); this.capMeshes[k] = null }
+      if (m) { this.freeGeo(m.geometry); this.chunkRoot.remove(m); this.capMeshes[k] = null }
     }
   }
 
@@ -3599,11 +3682,11 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const m = this.model
     if (this.workerModel !== m) {
       // El worker se queda con su copia de los bloques: el corte en Y se malla en
-      // cada frame del arrastre y mandarle 140 MB (L) cada vez no es una opción.
+      // cada frame del arrastre y mandárselos cada vez no es una opción.
       // Sin worker no hace falta copia (mismo hilo, no se modifican).
-      const blocks = this.worker ? m.blocks.slice() : m.blocks
-      this.send({ type: 'model', width: m.width, height: m.height, length: m.length, blocks, palette: m.palette, chunk: [CHUNK_XZ, CHUNK_Y] },
-        this.worker ? [blocks.buffer] : [])
+      // Se copian las secciones (postMessage las clona), no el volumen en plano.
+      const blocks = this.worker ? m.blocks.toData() : m.blocks
+      this.send({ type: 'model', width: m.width, height: m.height, length: m.length, blocks, palette: m.palette, chunk: [CHUNK_XZ, CHUNK_Y] })
       this.workerModel = m
       this.modelGen = this.meshGen + 1
       // Con el modelo nuevo el mesher olvida la capa fantasma: si ya se pidió, otra vez.
@@ -3635,7 +3718,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   // Con la luz por vértice en exhibición, o en la vista normal desde que se hizo de
   // noche con el cielo de Minecraft: si no, la malla es la de siempre.
   private meshOptions(): MeshOptions {
-    return { ao: this.ao, leaves: this.leavesMode, light: this.showcase || this.scPending || this.nightLatch }
+    return { ao: this.ao, leaves: this.leavesMode, light: this.showcase || this.scPending || this.nightLatch, compact: this.compact, maxQuads: this.compact ? MAX_QUADS_VIEWER : undefined }
   }
 
   // ── End portal / gateway animado (campo de estrellas con parallax) ────────────
@@ -3664,12 +3747,15 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     })
     if (!any) return
     const { width: W, height: H, length: L, blocks } = m
-    const n = Math.min(blocks.length, W * H * L)
-    for (let i = 0; i < n; i++) {
-      const k = kind[blocks[i]]
-      if (!k) continue
-      this.portalCells.push({ x: i % W, y: Math.floor(i / (W * L)), z: Math.floor(i / W) % L, gateway: k === 2 })
-    }
+    // Solo se miran las secciones que tienen alguno.
+    blocks.eachWith(kind, (cells, x0, y0, z0) => {
+      for (let i = 0; i < 4096; i++) {
+        const k = kind[cells[i]]
+        if (!k) continue
+        const x = x0 + (i & 15), y = y0 + (i >> 8), z = z0 + ((i >> 4) & 15)
+        if (x < W && y < H && z < L) this.portalCells.push({ x, y, z, gateway: k === 2 })
+      }
+    })
   }
 
   private buildEndPortal(): void {

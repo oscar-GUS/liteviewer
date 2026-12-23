@@ -21,12 +21,20 @@ const TAG_COMPOUND = 10
 
 const decoder = new TextDecoder('utf-8')
 
-class NbtReader {
+export class NbtReader {
   private view: DataView
-  private off = 0
+  /** Posición de lectura. */
+  off = 0
 
-  constructor(bytes: Uint8Array) {
+  constructor(bytes: Uint8Array, off = 0) {
     this.view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    this.off = off
+  }
+
+  // Los arrays tipados se crean sobre el búfer entero, que puede seguir más allá de
+  // `bytes` (un trozo de la lectura en streaming, ver nbtStream.ts).
+  private room(n: number): void {
+    if (n < 0 || this.off + n > this.view.byteLength) throw new RangeError('NBT: fin de los datos')
   }
 
   private u8(): number {
@@ -74,12 +82,13 @@ class NbtReader {
   private str(): string {
     const len = this.view.getUint16(this.off)
     this.off += 2
+    this.room(len)
     const bytes = new Uint8Array(this.view.buffer, this.view.byteOffset + this.off, len)
     this.off += len
     return decoder.decode(bytes)
   }
 
-  private payload(type: number): NbtValue {
+  payload(type: number): NbtValue {
     switch (type) {
       case 1: return this.i8()
       case 2: return this.i16()
@@ -89,6 +98,7 @@ class NbtReader {
       case 6: return this.f64()
       case 7: { // TAG_Byte_Array
         const len = this.i32()
+        this.room(len)
         const arr = new Int8Array(this.view.buffer, this.view.byteOffset + this.off, len).slice()
         this.off += len
         return arr
@@ -113,12 +123,14 @@ class NbtReader {
       }
       case 11: { // TAG_Int_Array
         const len = this.i32()
+        this.room(len * 4)
         const arr = new Int32Array(len)
         for (let i = 0; i < len; i++) arr[i] = this.i32()
         return arr
       }
       case 12: { // TAG_Long_Array
         const len = this.i32()
+        this.room(len * 8)
         const arr = new BigInt64Array(len)
         for (let i = 0; i < len; i++) arr[i] = this.i64()
         return arr
