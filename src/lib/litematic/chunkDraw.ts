@@ -30,6 +30,8 @@ const BATCH = 32
 // se dibujaría en tandas. Medido en Firefox (que no tiene WEBGL_multi_draw) con una RTX 4060.
 const RUN_COST = 3000, BATCH_COST = 2
 const QUAD_MS = 7e-7
+// Desde aquí, lo translúcido se ordena por mallas y no por secciones.
+const FAR_BLEND = 64
 // Quads por dibujo de un tirón: los que caben con índices de 16 bits.
 const RUN = 16384
 
@@ -68,7 +70,7 @@ export interface RawGeo {
   vis: number
 }
 
-interface Locs { on: WebGLUniformLocation | null; run: WebGLUniformLocation | null; inst: number }
+interface Locs { on: WebGLUniformLocation | null; run: WebGLUniformLocation | null; org: WebGLUniformLocation | null; inst: number }
 interface GLState { bindTexture(type: number, tex: WebGLTexture | null, slot?: number): void; pixelStorei(name: number, v: number | boolean): void }
 
 const _m = new THREE.Matrix4(), _f = new THREE.Frustum()
@@ -78,7 +80,7 @@ const _m = new THREE.Matrix4(), _f = new THREE.Frustum()
 const dummy = new THREE.DataTexture(new Uint32Array(2), 1, 1, THREE.RGIntegerFormat, THREE.UnsignedIntType)
 dummy.internalFormat = 'RG32UI'
 dummy.needsUpdate = true
-const U_TEX = { value: dummy }, U_ON = { value: 0 }, U_RUN = { value: new THREE.Vector3() }
+const U_TEX = { value: dummy }, U_ON = { value: 0 }, U_RUN = { value: new THREE.Vector3() }, U_ORG = { value: new THREE.Vector3() }
 
 /**
  * Hace que el vertex shader saque position, uv, color, palIdx y lit de los datos de
@@ -89,12 +91,14 @@ export function pullPatch(sh: THREE.WebGLProgramParametersWithUniforms): void {
   sh.uniforms.cdTex = U_TEX
   sh.uniforms.cdOn = U_ON
   sh.uniforms.cdRun = U_RUN
+  sh.uniforms.cdOrg = U_ORG
   const v = sh.vertexShader
   const pal = v.includes('attribute float palIdx'), lit = v.includes('attribute vec4 lit')
   sh.vertexShader = v.replace('void main() {', `
 uniform highp usampler2D cdTex;
 uniform highp int cdOn;   // 0: atributos; 1: tandas (cdInst); 2: de un tirón (cdRun)
 uniform highp vec3 cdRun;
+uniform highp vec3 cdOrg;   // de un tirón: el origen de la malla, para no leerlo en cada vértice
 attribute vec3 cdInst;   // texel de la cabecera de la malla, cuántos quads quedan y texel del primero desde ella
 vec3 cdPos;
 vec2 cdUv;
@@ -136,11 +140,16 @@ void cdLee() {
   }
   int h = int(k.x);
   q += int(k.z);
-  uvec2 h0 = cdT(h), r = cdT(h + q);
+  vec3 org = cdOrg;
+  if (cdOn == 1) {
+    uvec2 h0 = cdT(h);
+    org = vec3((ivec3(h0.x & 65535u, h0.x >> 16, h0.y) - 32768) * ${PACK_STEPS / 2});
+  }
+  uvec2 r = cdT(h + q);
   int f = h + ${HEAD} + 6 * int((r.y & 65535u) | (((r.x >> 21) & 31u) << 16));
   uvec2 p = cdT(f + c);
   ivec3 b = ivec3(uvec3(r.x, r.x >> 7, r.x >> 14) % 128u);
-  cdPos = vec3(b * ${PACK_STEPS} + ivec3(p.x & 65535u, p.x >> 16, p.y & 65535u) + (ivec3(h0.x & 65535u, h0.x >> 16, h0.y) - 32768) * ${PACK_STEPS / 2});
+  cdPos = vec3(b * ${PACK_STEPS} + ivec3(p.x & 65535u, p.x >> 16, p.y & 65535u)) + org;
   uint t = cdT2(f + 4, c);
   cdUv = vec2(t & 65535u, t >> 16) / 65535.0;
 #if defined( USE_COLOR_ALPHA )
@@ -224,6 +233,7 @@ export class ChunkDraw {
   private highs = new Uint8Array(256)
   private cellOf = new Int32Array(256 * QUAD_GROUPS)
   private readonly runs: number[] = []   // de un tirón: cabecera, primer quad y cuántos
+  private readonly runOf: RawGeo[] = []  // y de qué malla
   private readonly order: number[] = []
   private readonly dist: number[] = []
 
@@ -382,7 +392,7 @@ export class ChunkDraw {
 
   private locsOf(p: WebGLProgram): Locs {
     let l = this.locs.get(p)
-    if (!l) this.locs.set(p, l = { on: this.gl.getUniformLocation(p, 'cdOn'), run: this.gl.getUniformLocation(p, 'cdRun'), inst: this.gl.getAttribLocation(p, 'cdInst') })
+    if (!l) this.locs.set(p, l = { on: this.gl.getUniformLocation(p, 'cdOn'), run: this.gl.getUniformLocation(p, 'cdRun'), org: this.gl.getUniformLocation(p, 'cdOrg'), inst: this.gl.getAttribLocation(p, 'cdInst') })
     return l
   }
 
@@ -429,7 +439,7 @@ export class ChunkDraw {
 
   // Si sale a cuenta dibujar una malla de un tirón, con lo tapado incluido, apunta en `runs`
   // los grupos que se ven desde donde está la cámara.
-  private inRuns(raw: RawGeo, facing: boolean, persp: boolean, eye: number[]): boolean {
+  private inRuns(raw: RawGeo, facing: boolean, persp: boolean, eye: number[], always = false): boolean {
     if (!this.byRuns || raw.layers[0] > 0 || raw.layers[1] < raw.height) return false
     let vis = raw.quads
     if (this.hide) {
@@ -457,9 +467,18 @@ export class ChunkDraw {
     const each = raw.whole ? BATCH_COST : BATCH_COST / 2, one = quads + (runs.length - n) / 3 * RUN_COST, some = quads * vis / raw.quads * each
     this.full += Math.min(one, quads * each)
     this.cost += Math.min(one, some)
-    if (one > some) { runs.length = n; return false }
+    if (one > some && !always) { runs.length = n; return false }
+    while (this.runOf.length < runs.length / 3) this.runOf.push(raw)
     this.drawn += quads
     return true
+  }
+
+  // Si la cámara está a más de FAR_BLEND bloques de la caja de una malla.
+  private farFrom(raw: RawGeo, eye: number[]): boolean {
+    const b = raw.box
+    let d = 0
+    for (let x = 0; x < 3; x++) { const k = Math.max(b[x] - eye[x], 0, eye[x] - b[x + 3]); d += k * k }
+    return d > FAR_BLEND * FAR_BLEND
   }
 
   // Pasa por miles de secciones por frame: todo a mano y sin llamar a casi nada.
@@ -601,12 +620,15 @@ export class ChunkDraw {
     const facing = material.side === THREE.FrontSide && !this._waves
     this.n = 0
     const runs = this.runs
-    runs.length = 0
+    runs.length = this.runOf.length = 0
     // De cada página seguida, dónde empieza lo suyo en `batch` y en `runs`.
     const parts: [Page, number, number][] = []
     for (const raw of todo) {
       if (parts[parts.length - 1]?.[0] !== raw.page) parts.push([raw.page, this.n, runs.length])
-      if (blend || !this.inRuns(raw, facing, persp, eye)) this.collect(raw, blend, facing, persp, eye)
+      // Lo translúcido de lejos, de un tirón siempre: con solo las mallas ordenadas entre sí
+      // basta, y si cambiara de forma según lo tapado, cambiaría el orden y el color.
+      const far = !blend || (persp && this.farFrom(raw, eye))
+      if (!far || !this.inRuns(raw, facing, persp, eye, blend)) this.collect(raw, blend, facing, persp, eye)
     }
     if (!this.n && !runs.length) return
     const prev = gl.getParameter(gl.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject | null
@@ -630,9 +652,15 @@ export class ChunkDraw {
       if (r1 > r0) {
         gl.bindVertexArray(this.runVao)
         gl.uniform1i(l.on, 2)
-        for (let r = r0; r < r1; r += 3) for (let q = 0; q < runs[r + 2]; q += RUN) {
-          gl.uniform3f(l.run, runs[r], RUN, runs[r + 1] + q)
-          gl.drawElements(gl.TRIANGLES, Math.min(RUN, runs[r + 2] - q) * 6, gl.UNSIGNED_SHORT, 0)
+        let last: RawGeo | null = null
+        for (let r = r0; r < r1; r += 3) {
+          const raw = this.runOf[r / 3], o = raw.origin
+          if (raw !== last) gl.uniform3f(l.org, o[0] * PACK_STEPS, o[1] * PACK_STEPS, o[2] * PACK_STEPS)
+          last = raw
+          for (let q = 0; q < runs[r + 2]; q += RUN) {
+            gl.uniform3f(l.run, runs[r], RUN, runs[r + 1] + q)
+            gl.drawElements(gl.TRIANGLES, Math.min(RUN, runs[r + 2] - q) * 6, gl.UNSIGNED_SHORT, 0)
+          }
         }
       }
       if (from === to) continue
