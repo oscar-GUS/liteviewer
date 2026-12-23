@@ -29,6 +29,7 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
 import { ChunkDraw, RawGeo, pullable } from './chunkDraw'
 import { Showcase, ScQuality, lightQualityHint, HORA_MIN, HORA_MAX } from './showcase'
+import { Cercania } from './cercania'
 import { VanillaSky, HORA_NORMAL, luzDeDia } from './vanillaSky'
 import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js'
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js'
@@ -77,7 +78,23 @@ const Y_AXIS = new THREE.Vector3(0, 1, 0)
 const FLY_TAU = 0.09
 // Velocidad del vuelo con el multiplicador a 1 (1.00×), en radios de la build por
 // segundo. Antes 0,9; dos veces un 25 % más rápido. El suavizado (FLY_TAU) no cambia.
+// Es el tope: en una build gigante serían más de mil bloques por segundo también pegado
+// a una pared, así que cerca de los bloques manda FLY_NEAR.
 const FLY_SPEED = 0.9 * 1.25 * 1.25
+// Bloques por segundo tocando un bloque; se le suma lo que haya hasta el más cercano. (En
+// Minecraft se vuela a 11 y, esprintando, a 22.) Una build pequeña no llega a notarlo.
+const FLY_NEAR = 14
+// Con la tecla puesta un rato se acelera hasta FLY_RAMP veces, para cruzar una build
+// grande por dentro o a ras de los tejados sin eternizarse: empieza a los
+// FLY_RAMP_FROM segundos y tarda FLY_RAMP_S.
+const FLY_RAMP = 3
+const FLY_RAMP_FROM = 0.8
+const FLY_RAMP_S = 2.5
+// Cada cuánto (ms) se mira lo que hay cerca, y lo que tarda (s) en notarse: al acercarse
+// se frena pronto y al alejarse se acelera poco a poco.
+const NEAR_MS = 80
+const NEAR_TAU_IN = 0.1
+const NEAR_TAU_OUT = 0.4
 // Gestos: lo que tiene que moverse el puntero (px) para que deje de ser un clic,
 // con ratón y con el dedo; ventana del doble clic/toque; duración de las
 // transiciones de cámara; y cuánto dura la inercia al soltar (constante de
@@ -431,6 +448,12 @@ export class SchematicViewer {
   private _flyVel = new THREE.Vector3()      // velocidad de vuelo actual (suavizada)
   private _flyDesired = new THREE.Vector3()  // velocidad objetivo según teclas
   private _flyMove = new THREE.Vector3()     // desplazamiento del frame
+  private flyT0 = 0          // desde cuándo hay alguna tecla de vuelo pulsada
+  private flyTop = 0         // velocidad que toca según lo que haya cerca (suavizada)
+  private flyTopGoal = 0     // la última calculada
+  private flyTopT = 0        // y cuándo
+  private near: Cercania | null = null
+  private orbitK = 1         // cuánto gira este arrastre respecto a lo normal (ver nearOrbit)
   // Gestos sobre el lienzo (ver onPtrDown). Botón izquierdo o un dedo: en vista
   // libre orbita alrededor del bloque que había bajo el puntero al empezar ('orbit')
   // o, con el vuelo activado, mira en primera persona ('look'); en iso/orto desplaza
@@ -1801,8 +1824,12 @@ export class SchematicViewer {
       -((clientY - rect.top) / rect.height) * 2 + 1,
     )
     this.raycaster.setFromCamera(this.pickNdc, this.activeCam)
+    return this.rayHit(this.raycaster.ray)
+  }
+
+  private rayHit(ray: THREE.Ray): { x: number; y: number; z: number; state: BlockState; point: THREE.Vector3 } | null {
+    if (!this.model) return null
     const { width: W, height: H, length: L, blocks, palette } = this.model
-    const ray = this.raycaster.ray
     // Origen/dirección en coords de rejilla (el mesh está centrado en el origen).
     const o = [ray.origin.x + W / 2, ray.origin.y + H / 2, ray.origin.z + L / 2]
     const d = [ray.direction.x, ray.direction.y, ray.direction.z]
@@ -2884,7 +2911,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     this.canvas.removeEventListener('pointermove', this.onPtrMove)
     this.canvas.removeEventListener('pointerup', this.onPtrUp)
     this.canvas.removeEventListener('pointercancel', this.onPtrUp)
-    this.canvas.removeEventListener('wheel', this.onWheel)
+    this.canvas.removeEventListener('wheel', this.onWheel, { capture: true })
     this.canvas.removeEventListener('pointerenter', this.onPtrEnter)
     this.canvas.removeEventListener('pointerleave', this.onPtrLeave)
     this.canvas.removeEventListener('contextmenu', this.onContextMenu)
@@ -3014,7 +3041,8 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     this.canvas.addEventListener('pointermove', this.onPtrMove)
     this.canvas.addEventListener('pointerup', this.onPtrUp)
     this.canvas.addEventListener('pointercancel', this.onPtrUp)
-    this.canvas.addEventListener('wheel', this.onWheel, { passive: true })
+    // En la captura: antes que OrbitControls, que es quien acerca.
+    this.canvas.addEventListener('wheel', this.onWheel, { passive: true, capture: true })
     this.canvas.addEventListener('contextmenu', this.onContextMenu)
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
@@ -3029,7 +3057,43 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   private onContextMenu = (e: Event): void => { e.preventDefault() }   // el derecho gira
 
   // Coger la cámara (o mover la rueda) corta la transición que esté en curso.
-  private onWheel = (): void => { this.camTween = null }
+  private onWheel = (e: WheelEvent): void => {
+    this.camTween = null
+    this.retarget(e.clientX, e.clientY, Math.min(12, this.boundingRadius))
+  }
+
+  /** Bloques que hay de la cámara libre al más cercano de los que se ven. */
+  private clearance(): number {
+    const m = this.model
+    if (!m) return Infinity
+    if (this.near?.model !== m) this.near = new Cercania(m)
+    const p = this.perspCam.position
+    return this.near.distancia(p.x + m.width / 2, p.y + m.height / 2, p.z + m.length / 2, this.slice)
+  }
+
+  // La rueda, el pellizco y desplazar avanzan en proporción a lo lejos que esté el
+  // objetivo de la cámara. Ese objetivo se quedaba a la distancia del encuadre inicial
+  // aunque se hubiera volado hasta una pared (en una build gigante, cada paso de rueda
+  // eran más de cien bloques), así que antes de cada gesto se pone a la altura de lo que
+  // hay bajo el puntero o, si es cielo, de lo más cercano. La vista no cambia.
+  // En exhibición con el giro puesto, no: el objetivo es el eje.
+  private retarget(clientX: number, clientY: number, min: number): void {
+    if (this.view !== 'free' || !this.model || this.controls.autoRotate) return
+    const cam = this.perspCam.position, t = this.controls.target
+    const fwd = new THREE.Vector3().subVectors(t, cam).normalize()
+    const hit = this.castRay(clientX, clientY)
+    const d = hit ? hit.point.sub(cam).dot(fwd) : this.clearance()
+    if (!Number.isFinite(d)) return
+    t.copy(cam).addScaledVector(fwd, Math.max(min, d))
+  }
+
+  // El derecho gira alrededor del centro de la build. En una gigante, con la cámara
+  // junto a los bloques, un gesto pequeño la mandaba a cientos de bloques: cuanto más
+  // cerca de ellos y más lejos del centro, menos gira.
+  private nearOrbit(): number {
+    const brazo = this.perspCam.position.distanceTo(this.pivot)
+    return Math.min(1, Math.max(0.15, (this.clearance() + 40) / Math.max(1, brazo * 0.35)))
+  }
 
   private onPtrDown = (e: PointerEvent): void => {
     this.camTween = null
@@ -3039,6 +3103,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (this.ptrs.size > 1) {
       // Segundo dedo: zoom y desplazar (OrbitControls). El giro de un dedo se corta y
       // no vuelve hasta levantarlos todos, o daría un salto al soltar uno.
+      this.retarget((e.clientX + this.lookPX) / 2, (e.clientY + this.lookPY) / 2, Math.min(12, this.boundingRadius))
       if (this.gesture) { this.gesture.multi = true; this.gesture.mode = 'other' }
       this.orbitVel.yaw = this.orbitVel.pitch = 0
       this.lookVel.yaw = this.lookVel.pitch = 0
@@ -3053,6 +3118,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       : e.button === 0 ? (libre ? 'look' : 'pan')
       : e.button === 2 ? (libre && !e.shiftKey ? 'orbit' : 'pan')
       : 'other'
+    if (e.button === 1 || mode === 'pan') this.retarget(e.clientX, e.clientY, 2)
     this.gesture = { id: e.pointerId, x0: e.clientX, y0: e.clientY, t0: performance.now(), touch, button: e.button, moved: false, multi: false, mode }
     this.lookPX = e.clientX; this.lookPY = e.clientY
     // Agarrar corta la inercia que hubiera.
@@ -3068,7 +3134,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       // Hasta pasar el umbral sigue siendo un clic.
       if (Math.hypot(e.clientX - g.x0, e.clientY - g.y0) < (g.touch ? DRAG_PX_TOUCH : DRAG_PX)) return
       g.moved = true
-      if (g.mode === 'orbit') this.centerPivot()
+      if (g.mode === 'orbit') { this.centerPivot(); this.orbitK = this.nearOrbit() }
       this.updateCursor()
     }
     if (g.mode === 'other') return
@@ -3187,7 +3253,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   // gira la build a la derecha; hacia abajo, la cámara sube. Un arrastre de toda la
   // altura del lienzo son unos 290°.
   private orbitBy(dx: number, dy: number): void {
-    const sens = (Math.PI * 1.6) / Math.max(300, this.canvas.clientHeight)
+    const sens = (Math.PI * 1.6) / Math.max(300, this.canvas.clientHeight) * this.orbitK
     const yaw = -dx * sens, pitch = -dy * sens
     this.applyOrbit(yaw, pitch)
     this.trackVel(this.orbitVel, yaw, pitch)
@@ -3260,7 +3326,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const k = this.flyKey(e)
     if (!k) return
     if (k === 'w' || k === 'a' || k === 's' || k === 'd' || k === 'up') e.preventDefault()
-    if (this.keys.size === 0) this.lastFlyT = performance.now()                            // primer tecla → resetea dt
+    if (this.keys.size === 0) this.lastFlyT = this.flyT0 = performance.now()               // primer tecla → resetea dt
     this.keys.add(k)
     this.scheduleRender()
   }
@@ -3274,7 +3340,8 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
 
   // Integra el movimiento por teclado: avanza cámara + target juntos según la
   // orientación actual (W/S adelante-atrás, A/D laterales, Espacio/Shift sube-baja).
-  // Solo en vista libre; velocidad escalada al tamaño del modelo.
+  // Solo en vista libre; velocidad según lo que haya cerca y, de tope, el tamaño del
+  // modelo (ver flyLimit).
   // Devuelve true mientras la cámara siga moviéndose (teclas pulsadas o deslizándose),
   // para que el bucle de render continúe hasta que la velocidad decaiga a cero.
   private updateFly(): boolean {
@@ -3300,15 +3367,17 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     // Mayús es bajar, salvo mientras desplaza con Mayús + derecho.
     if (this.keys.has('down') && this.gesture?.mode !== 'pan') this._flyDesired.addScaledVector(Y_AXIS, -1)
     if (this._flyDesired.lengthSq() > 0) {
-      this._flyDesired.normalize().multiplyScalar(this.boundingRadius * FLY_SPEED * this.flySpeedMul)
+      this._flyDesired.normalize()
+      this._flyDesired.multiplyScalar(this.flyLimit(this._flyDesired, now, dt) * this.flySpeedMul)
     }
 
     // Suavizado exponencial (independiente del framerate) hacia la velocidad objetivo.
     const smooth = 1 - Math.exp(-dt / FLY_TAU)
     this._flyVel.lerp(this._flyDesired, smooth)
 
-    // Umbral de parada relativo al tamaño del modelo (mismo tacto en todos los tamaños).
-    const stopSq = (this.boundingRadius * 1e-3) ** 2
+    // Umbral de parada relativo al tamaño del modelo (mismo tacto en todos los tamaños),
+    // con tope: en una gigante, cerca de los bloques, se vería parar de golpe.
+    const stopSq = (Math.min(100, this.boundingRadius) * 1e-3) ** 2
     if (this._flyVel.lengthSq() < stopSq && this._flyDesired.lengthSq() === 0) {
       this._flyVel.set(0, 0, 0)
       return false
@@ -3318,6 +3387,26 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     cam.position.add(this._flyMove)
     this.controls.target.add(this._flyMove)   // mover ambos mantiene el offset → se sigue pudiendo orbitar
     return true
+  }
+
+  // Bloques por segundo que tocan volando hacia `dir` (normalizada). Lo que hay hasta el
+  // bloque más cercano marca el paso, el rato con la tecla puesta lo sube y lo que hay
+  // justo delante lo baja: se llega a una pared frenando, no de golpe.
+  private flyLimit(dir: THREE.Vector3, now: number, dt: number): number {
+    const max = this.boundingRadius * FLY_SPEED
+    if (max <= FLY_NEAR) return max
+    const arranca = now - this.flyTopT > 400   // venía parada: sin nada que suavizar
+    if (now - this.flyTopT >= NEAR_MS) {
+      this.flyTopT = now
+      const rato = Math.min(1, Math.max(0, ((now - this.flyT0) / 1000 - FLY_RAMP_FROM) / FLY_RAMP_S))
+      const paso = (FLY_NEAR + this.clearance()) * (1 + (FLY_RAMP - 1) * rato)
+      const cam = this.perspCam.position
+      const hit = this.rayHit(new THREE.Ray(cam.clone(), dir.clone()))
+      this.flyTopGoal = Math.min(max, paso, hit ? FLY_NEAR + hit.point.distanceTo(cam) : Infinity)
+    }
+    if (arranca) this.flyTop = this.flyTopGoal
+    else this.flyTop += (this.flyTopGoal - this.flyTop) * (1 - Math.exp(-dt / (this.flyTopGoal < this.flyTop ? NEAR_TAU_IN : NEAR_TAU_OUT)))
+    return this.flyTop
   }
 
   /** Solicita un frame si no hay uno pendiente ya. */

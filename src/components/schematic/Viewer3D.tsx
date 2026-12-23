@@ -1648,6 +1648,9 @@ function AjustesVista({ teclado, exhibicion, photoBusy, onFoto, fondo, onFondo, 
 interface Viewer3DProps {
   cargado: Cargado
   title:   string
+  // Ya se ve la build (la primera malla de cada `cargado`). Hasta entonces el lienzo está
+  // vacío: lo tapa quien monta el visor, con CargaVisor.
+  onConstruida?: () => void
   onClose?: () => void   // si se pasa → modo pantalla completa (overlay + botón Cerrar + ESC)
   // Vista integrada (ficha): solo el lienzo, sin barra ni paneles y sin seleccionar
   // bloques. Es el MISMO visor que la pantalla completa: LitematicViewer solo
@@ -1719,7 +1722,7 @@ type DocFs = Document & { webkitFullscreenElement?: Element | null; webkitExitFu
 type ElFs = HTMLElement & { webkitRequestFullscreen?: () => void }
 const fsElement = () => document.fullscreenElement ?? (document as DocFs).webkitFullscreenElement ?? null
 
-export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo, idioma = 'es' }: Viewer3DProps) {
+export function Viewer3D({ cargado, title, onConstruida, onClose, embedded = false, onArchivo, idioma = 'es' }: Viewer3DProps) {
   const tx = TEXTOS_VISOR[idioma] ?? TEXTOS_VISOR.es
   const fullscreen = !!onClose && !embedded
   const viewerRef  = useRef<SchematicViewer | null>(null)
@@ -2638,6 +2641,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
       <ViewerCanvas cargado={cargado} viewerRef={viewerRef} onReady={() => setReady(true)}
         onRebuild={(t) => {
           setMalla({ de: cargado, truncada: t })
+          onConstruida?.()
           setHojasRapidas(!!viewerRef.current?.leavesFast)
           setHojasCaben(viewerRef.current?.fancyLeavesFit ?? true)
         }}
@@ -2646,21 +2650,14 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
         onHeading={(h) => rumboRef.current?.(h)}
         className="absolute inset-0" style={{ width: '100%', height: '100%' }} />
 
-      {/* Hasta la primera malla el lienzo sale vacío: que se vea que está trabajando.
-          No captura el puntero, así que la cámara ya se puede mover. */}
-      {!construida && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 pointer-events-none" role="status">
-          <div className="w-8 h-8 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin" aria-hidden="true" />
-          <span className="text-xs text-[#A1A1AA]">{tx.construyendo}</span>
-        </div>
-      )}
-
-      {/* Una build gigante aparece por partes: cuánto lleva, sin tapar lo que ya se ve. */}
+      {/* Una build gigante aparece por partes: cuánto lleva, sin tapar lo que ya se ve.
+          En la ficha, a la izquierda: a la derecha está el botón de cerrar el visor. */}
       {construida && avance < 1 && (
-        <div className="absolute left-1/2 z-10 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] text-[#F5F5F0] pointer-events-none" role="status"
-          style={{ top: embedded ? 12 : 60, transform: 'translateX(-50%)', background: 'rgba(22,22,24,.94)', border: '1px solid #2A2A2E' }}>
-          <span className="w-3 h-3 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin" aria-hidden="true" />
+        <div className="absolute z-10 overflow-hidden px-3.5 pt-1.5 pb-2 rounded-lg text-[11px] text-[#F5F5F0] whitespace-nowrap tabular-nums pointer-events-none" role="status"
+          style={{ ...(embedded ? { top: 12, left: 12 } : { top: 60, left: '50%', transform: 'translateX(-50%)' }), background: 'rgba(22,22,24,.94)', border: '1px solid #2A2A2E' }}>
           {tx.construyendoPct(Math.floor(avance * 100))}
+          <span className="absolute left-0 bottom-0 h-[3px] transition-[width] duration-200" aria-hidden="true"
+            style={{ width: `${avance * 100}%`, background: 'linear-gradient(90deg, #D9711A, #FF9A3D)' }} />
         </div>
       )}
 

@@ -215,6 +215,8 @@ const es = {
   cerrarAmpliado: 'Cerrar el visor ampliado',
 
   // ── Lienzo y avisos ──
+  descargando: 'Descargando archivo…',
+  leyendo: 'Leyendo bloques…',
   construyendo: 'Construyendo modelo…',
   construyendoPct: (n: number) => `Construyendo modelo… ${n} %`,
   truncadaCorta: 'Build demasiado grande: faltan caras.',
@@ -438,6 +440,8 @@ const en: TextosVisor = {
   pantallaCompleta: 'Fullscreen',
   cerrarAmpliado: 'Close the expanded viewer',
 
+  descargando: 'Downloading file…',
+  leyendo: 'Reading blocks…',
   construyendo: 'Building model…',
   construyendoPct: (n: number) => `Building model… ${n}%`,
   truncadaCorta: 'Build too big: some faces are missing.',

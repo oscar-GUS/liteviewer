@@ -9,7 +9,8 @@ import { parseSchematicFile } from '@/lib/litematic/parse'
 import { Atlas } from '@/lib/litematic/atlas'
 import { ModelDB } from '@/lib/litematic/models'
 import { Viewer3D, type Cargado } from '@/components/schematic/Viewer3D'
-import type { IdiomaVisor } from '@/components/schematic/viewer3dTextos'
+import { CargaVisor } from '@/components/schematic/CargaVisor'
+import { TEXTOS_VISOR, type IdiomaVisor } from '@/components/schematic/viewer3dTextos'
 
 export const IDIOMA: IdiomaVisor =
   new URLSearchParams(window.location.search).get('lang') === 'en' ? 'en' : 'es'
@@ -23,7 +24,6 @@ const TEXTOS = {
     nuncaSale: 'el archivo nunca sale de tu navegador',
     subtitulo: 'Visualiza tus schematics en 3D sin subirlos a ningún servidor',
     cargarOtro: 'Cargar otro',
-    procesando: 'Procesando schematic…',
     cancelar: 'Cancelar',
     errorDesconocido: 'Error desconocido',
     noSePudo: 'No se pudo procesar el archivo',
@@ -37,7 +37,6 @@ const TEXTOS = {
     nuncaSale: 'your file never leaves your browser',
     subtitulo: 'View your schematics in 3D without uploading them anywhere',
     cargarOtro: 'Load another',
-    procesando: 'Processing schematic…',
     cancelar: 'Cancel',
     errorDesconocido: 'Unknown error',
     noSePudo: "Couldn't process the file",
@@ -96,13 +95,14 @@ export default function VisorLocal() {
   const [cargado,  setCargado]  = useState<Cargado | null>(null)
   const [fileName, setFileName] = useState('')
   const [avance,   setAvance]   = useState(0)
+  const [visible,  setVisible]  = useState(false)   // la build ya se ve: fuera la pantalla de carga
   // Lectura en curso: al cancelar o abrir otro archivo se corta.
   const lectura = useRef<AbortController | null>(null)
 
   const handleFile = useCallback(async (file: File) => {
     lectura.current?.abort()
     const ctl = lectura.current = new AbortController()
-    setEstado('loading'); setErrorMsg(''); setCargado(null); setAvance(0)
+    setEstado('loading'); setErrorMsg(''); setCargado(null); setAvance(0); setVisible(false)
     setFileName(file.name)
     try {
       const [model, atlas, db] = await Promise.all([
@@ -162,22 +162,6 @@ export default function VisorLocal() {
         </div>
       )}
 
-      {estado === 'loading' && (
-        <div className="flex flex-col items-center justify-center py-32 gap-4">
-          <div className="w-10 h-10 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin" />
-          <p className="text-sm text-[#A1A1AA]">{tx.procesando}</p>
-          <p className="text-xs text-[#52525A]">{fileName}</p>
-          <div role="progressbar" aria-label={tx.procesando} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(avance * 100)}
-            className="w-56 h-1 rounded-full bg-[#1E1E21] overflow-hidden">
-            <div className="h-full bg-[#F4811F] transition-[width] duration-200" style={{ width: `${avance * 100}%` }} />
-          </div>
-          <button onClick={cancelar}
-            className="mt-2 px-4 py-2 rounded-lg bg-[#161618] border border-[#2A2A2E] text-sm text-[#A1A1AA] hover:text-[#F5F5F0] hover:border-[#3A3A3F] transition-colors">
-            {tx.cancelar}
-          </button>
-        </div>
-      )}
-
       {estado === 'error' && (
         <div className="flex flex-col items-center justify-center py-32 gap-4">
           <svg width="32" height="32" viewBox="0 0 24 24" fill="none" className="text-[#71717A]">
@@ -193,9 +177,22 @@ export default function VisorLocal() {
         </div>
       )}
 
-      {estado === 'loaded' && cargado && (
-        <div className="relative w-full" style={{ height: 'calc(100vh - 57px)' }}>
-          <Viewer3D cargado={cargado} title={nameNoExt} idioma={IDIOMA} />
+      {(estado === 'loading' || estado === 'loaded') && (
+        <div className="relative w-full overflow-hidden" style={{ height: 'calc(100vh - 57px)' }}>
+          {cargado && <Viewer3D cargado={cargado} title={nameNoExt} idioma={IDIOMA} onConstruida={() => setVisible(true)} />}
+          {/* Encima de la barra y los paneles del visor, que llegan a z-40. */}
+          <div className="absolute inset-0 z-50 pointer-events-none [&>*]:pointer-events-auto">
+            <CargaVisor key={fileName} titulo={nameNoExt} fin={visible}
+              progreso={cargado ? 0.8 : avance * 0.75}
+              texto={cargado ? TEXTOS_VISOR[IDIOMA].construyendo : TEXTOS_VISOR[IDIOMA].leyendo}>
+              {!cargado && (
+                <button onClick={cancelar}
+                  className="mt-5 px-4 py-2 rounded-lg bg-[#161618] border border-[#2A2A2E] text-sm text-[#A1A1AA] hover:text-[#F5F5F0] hover:border-[#3A3A3F] transition-colors">
+                  {tx.cancelar}
+                </button>
+              )}
+            </CargaVisor>
+          </div>
         </div>
       )}
     </main>
