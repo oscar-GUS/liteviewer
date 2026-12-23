@@ -5,7 +5,7 @@
 // Idioma: español por defecto; con ?lang=en (lo pone /en/herramientas/visor-schematic
 // de MineLite) la página y el visor salen en inglés.
 import { useCallback, useRef, useState } from 'react'
-import { parseSchematicBuffer } from '@/lib/litematic/parse'
+import { parseSchematicFile } from '@/lib/litematic/parse'
 import { Atlas } from '@/lib/litematic/atlas'
 import { ModelDB } from '@/lib/litematic/models'
 import { Viewer3D, type Cargado } from '@/components/schematic/Viewer3D'
@@ -24,7 +24,7 @@ const TEXTOS = {
     subtitulo: 'Visualiza tus schematics en 3D sin subirlos a ningún servidor',
     cargarOtro: 'Cargar otro',
     procesando: 'Procesando schematic…',
-    demasiadoGrande: 'Build demasiado grande para previsualizar en 3D. Descárgala para verla en Minecraft.',
+    cancelar: 'Cancelar',
     errorDesconocido: 'Error desconocido',
     noSePudo: 'No se pudo procesar el archivo',
     intentarOtro: 'Intentar con otro archivo',
@@ -38,7 +38,7 @@ const TEXTOS = {
     subtitulo: 'View your schematics in 3D without uploading them anywhere',
     cargarOtro: 'Load another',
     procesando: 'Processing schematic…',
-    demasiadoGrande: 'This build is too big to preview in 3D. Download it to see it in Minecraft.',
+    cancelar: 'Cancel',
     errorDesconocido: 'Unknown error',
     noSePudo: "Couldn't process the file",
     intentarOtro: 'Try another file',
@@ -95,17 +95,22 @@ export default function VisorLocal() {
   const [errorMsg, setErrorMsg] = useState('')
   const [cargado,  setCargado]  = useState<Cargado | null>(null)
   const [fileName, setFileName] = useState('')
+  const [avance,   setAvance]   = useState(0)
+  // Lectura en curso: al cancelar o abrir otro archivo se corta.
+  const lectura = useRef<AbortController | null>(null)
 
   const handleFile = useCallback(async (file: File) => {
-    setEstado('loading'); setErrorMsg(''); setCargado(null)
+    lectura.current?.abort()
+    const ctl = lectura.current = new AbortController()
+    setEstado('loading'); setErrorMsg(''); setCargado(null); setAvance(0)
     setFileName(file.name)
     try {
-      const buffer = await file.arrayBuffer()
-      const model  = await parseSchematicBuffer(buffer, file.name)
-      const [atlas, db] = await Promise.all([
+      const [model, atlas, db] = await Promise.all([
+        parseSchematicFile(file, { signal: ctl.signal, onProgress: (f) => { if (lectura.current === ctl) setAvance(f) } }),
         Atlas.load(),
         ModelDB.load(),
       ])
+      if (ctl.signal.aborted) return
       setCargado({ model, atlas, db })
       setEstado('loaded')
       // Para la analítica de MineLite, si va embebido: alguien ha abierto una build.
@@ -113,11 +118,15 @@ export default function VisorLocal() {
         window.parent.postMessage({ fuente: 'minelite-tool', tipo: 'tool_use', accion: 'abrir' }, '*')
       }
     } catch (e) {
-      setErrorMsg(e instanceof Error && e.message === 'SCHEMATIC_TOO_LARGE'
-        ? tx.demasiadoGrande
-        : (e instanceof Error ? e.message : tx.errorDesconocido))
+      if (ctl.signal.aborted) return
+      setErrorMsg(e instanceof Error ? e.message : tx.errorDesconocido)
       setEstado('error')
     }
+  }, [])
+
+  const cancelar = useCallback(() => {
+    lectura.current?.abort()
+    setEstado('idle'); setFileName('')
   }, [])
 
   const nameNoExt = fileName.replace(/\.(litematic|schem)$/i, '')
@@ -158,6 +167,15 @@ export default function VisorLocal() {
           <div className="w-10 h-10 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin" />
           <p className="text-sm text-[#A1A1AA]">{tx.procesando}</p>
           <p className="text-xs text-[#52525A]">{fileName}</p>
+          {/* La barra, solo si la lectura da para verla (los normales entran al momento). */}
+          <div role="progressbar" aria-label={tx.procesando} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(avance * 100)}
+            className="w-56 h-1 rounded-full bg-[#1E1E21] overflow-hidden">
+            <div className="h-full bg-[#F4811F] transition-[width] duration-200" style={{ width: `${avance * 100}%` }} />
+          </div>
+          <button onClick={cancelar}
+            className="mt-2 px-4 py-2 rounded-lg bg-[#161618] border border-[#2A2A2E] text-sm text-[#A1A1AA] hover:text-[#F5F5F0] hover:border-[#3A3A3F] transition-colors">
+            {tx.cancelar}
+          </button>
         </div>
       )}
 

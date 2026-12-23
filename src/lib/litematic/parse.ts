@@ -20,8 +20,8 @@ export interface ParseOptions {
 // que leerlo.
 const WORKER_MIN_BYTES = 256 * 1024
 
-export async function parseSchematicFile(file: File): Promise<SchematicModel> {
-  return parseSchematicBuffer(await file.arrayBuffer(), file.name)
+export async function parseSchematicFile(file: File, opts: ParseOptions = {}): Promise<SchematicModel> {
+  return parseSchematicBuffer(await file.arrayBuffer(), file.name, opts)
 }
 
 export async function parseSchematicBuffer(buf: ArrayBuffer, fileName: string, opts: ParseOptions = {}): Promise<SchematicModel> {

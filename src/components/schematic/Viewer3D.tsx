@@ -17,7 +17,6 @@ import { baseName, getBlockColor, toHex } from '@/lib/litematic/blockColors'
 import { shulkerKey, skullKey, type EntityManifest } from '@/lib/litematic/blockEntities'
 import { ensureItemAtlas, onItemAtlasLoad, itemIconStyle } from '@/lib/litematic/itemAtlas'
 import { cellIndex, isAir } from '@/lib/litematic/types'
-import { isTooLargeToRender } from '@/lib/litematic/limits'
 import type { SchematicModel, ContainerInfo, ContainerItem, SignText } from '@/lib/litematic/types'
 import { TEXTOS_VISOR, type IdiomaVisor, type TextosVisor } from './viewer3dTextos'
 
@@ -415,21 +414,18 @@ const ALCANCES: { v: Alcance }[] = [
   { v: 'todo' }, { v: 'capa' }, { v: 'corte' },
 ]
 
-// `grande`: build demasiado grande para dibujarla. Entonces es lo único que hay:
-// sale abierto, en el centro y con el aviso arriba.
 // Acaba por encima de la brújula y, en pantalla estrecha, del chip de Cortes, que va
 // abajo y si no quedaba debajo de la lista sin poder pulsarse. `oculto`: escondido
 // pero montado (la lista cuesta de calcular), mientras el panel del bloque o el
 // inventario ocupan su sitio arriba. `abajo`: lo que ocupa abajo el panel de capa
 // a capa en pantalla estrecha.
 // Cada fila: la casilla de "preparado" (solo en Todo: lo preparado es de la build
-// entera) y el resto, que resalta en 3D dónde va ese material. Sin `onResaltar`
-// (build demasiado grande, sin 3D) no hay nada que resaltar: la fila entera es la
-// casilla, como antes.
-function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, grande = false, oculto = false,
+// entera) y el resto, que resalta en 3D dónde va ese material. Sin `onResaltar` no hay
+// nada que resaltar: la fila entera es la casilla.
+function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, oculto = false,
   title, alcance, onAlcance, corte, capaY, capa, cortado, abajo = 0, resaltado, onResaltar }: {
   model: SchematicModel; atlas: Atlas; db: ModelDB | null; entityManifest: EntityManifest | null
-  abierto: boolean; onAbierto: (v: boolean) => void; grande?: boolean; oculto?: boolean
+  abierto: boolean; onAbierto: (v: boolean) => void; oculto?: boolean
   title: string; alcance: Alcance; onAlcance: (a: Alcance) => void
   corte: Corte; capaY: number; capa: { n: number; total: number }; cortado: boolean; abajo?: number
   resaltado: string | null; onResaltar?: (key: string | null, pals: number[]) => void
@@ -494,21 +490,9 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
   return (
     <div className="absolute z-10 flex flex-col overflow-hidden" role="group" aria-label={tx.materiales}
       // Abajo deja sitio a la brújula (y, en pantalla estrecha, al chip de Cortes).
-      style={{ top: 60, maxHeight: grande ? 'calc(100% - 76px)' : `calc(100% - ${148 + abajo}px)`, display: oculto ? 'none' : undefined,
-               ...(grande ? { left: '50%', transform: 'translateX(-50%)', width: 'min(92vw, 420px)' } : { right: 12, width: collapsed ? 'auto' : 'min(86vw, 300px)' }),
+      style={{ top: 60, maxHeight: `calc(100% - ${148 + abajo}px)`, display: oculto ? 'none' : undefined,
+               right: 12, width: collapsed ? 'auto' : 'min(86vw, 300px)',
                background: '#161618', border: '1px solid #2a2a2e', borderRadius: 14 }}>
-      {grande && (
-        <div className="flex items-start gap-2.5 px-3.5 pt-3.5 text-left">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" className="text-[#F4811F] shrink-0 mt-0.5" aria-hidden="true">
-            <path d="M12 2 2 7v10l10 5 10-5V7L12 2Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"/>
-            <path d="M2 7l10 5 10-5M12 12v10" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"/>
-          </svg>
-          <p className="text-[12px] leading-snug text-[#A1A1AA]">
-            <span className="font-semibold text-[#F5F5F0]">{tx.demasiadoGrandeTitulo}</span>{' '}
-            {tx.demasiadoGrandeTexto(fmt(model.totalBlocks, tx.locale))}
-          </p>
-        </div>
-      )}
       {/* Cabecera */}
       <div className="p-3.5 shrink-0" style={{ borderBottom: collapsed ? 'none' : '1px solid #2A2A2E' }}>
         <div className="flex items-center justify-between gap-2 mb-1.5">
@@ -535,8 +519,8 @@ function MaterialsPanel({ model, atlas, db, entityManifest, abierto, onAbierto, 
             </button>
           </div>
         </div>
-        {/* De qué parte es la lista (sin 3D no hay capas ni cortes que elegir). */}
-        {!collapsed && !grande && (
+        {/* De qué parte es la lista. */}
+        {!collapsed && (
           <div role="radiogroup" aria-label={tx.materialesDeAria} className="flex mb-2.5 rounded-lg overflow-hidden border border-[#2A2A2E]" style={{ background: '#0F0F11' }}>
             {ALCANCES.map(({ v }, i) => {
               const off = v === 'corte' && !cortado
@@ -1355,13 +1339,14 @@ interface ViewerCanvasProps {
   viewerRef:  React.MutableRefObject<SchematicViewer | null>
   onReady?:   () => void
   onRebuild?: (truncated: boolean) => void
+  onProgress?: (f: number) => void
   onTap?:     (clientX: number, clientY: number) => void
   onHeading?: (rad: number) => void
   className?: string
   style?:     React.CSSProperties
 }
 
-export function ViewerCanvas({ cargado, viewerRef, onReady, onRebuild, onTap, onHeading, className, style }: ViewerCanvasProps) {
+export function ViewerCanvas({ cargado, viewerRef, onReady, onRebuild, onProgress, onTap, onHeading, className, style }: ViewerCanvasProps) {
   const tx = useTx()
   const containerRef = useRef<HTMLDivElement>(null)
 
@@ -1382,6 +1367,7 @@ export function ViewerCanvas({ cargado, viewerRef, onReady, onRebuild, onTap, on
     const viewer = new SchematicViewer(canvas)
     viewerRef.current = viewer
     if (onRebuild) viewer.onRebuild = onRebuild
+    if (onProgress) viewer.onProgress = onProgress
     if (onTap) viewer.onTap = onTap
     if (onHeading) viewer.onHeading = onHeading
     viewer.setAtlas(cargado.atlas)
@@ -1736,8 +1722,6 @@ const fsElement = () => document.fullscreenElement ?? (document as DocFs).webkit
 export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo, idioma = 'es' }: Viewer3DProps) {
   const tx = TEXTOS_VISOR[idioma] ?? TEXTOS_VISOR.es
   const fullscreen = !!onClose && !embedded
-  // Demasiado grande para dibujarla: no hay visor 3D, pero sí lista de materiales.
-  const grande = isTooLargeToRender(cargado.model)
   const viewerRef  = useRef<SchematicViewer | null>(null)
   const [ready,    setReady]    = useState(false)
   // Primera malla de ESTE modelo (onRebuild). Hasta entonces el lienzo está vacío
@@ -1746,6 +1730,8 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
   const [malla,    setMalla]    = useState<{ de: Cargado; truncada: boolean } | null>(null)
   const construida = malla?.de === cargado
   const truncada   = construida && malla!.truncada
+  // Por dónde va la malla de una build gigante (de 0 a 1), que se ve a medio hacer.
+  const [avance,   setAvance]   = useState(1)
   const [viewMode, setViewMode] = useState<ViewMode>('free')
   const [ortoIdx,  setOrtoIdx]  = useState(0)
   const [moreOpen, setMoreOpen] = useState(false)   // menú "Más opciones" (lo que no cabe en la barra)
@@ -1787,13 +1773,13 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
   const [paneles,  setPaneles]  = useState(!embedded)
   const [corte,    setCorte]    = useState<Corte>(() => corteEntero(cargado.model))
   // Paneles abiertos o minimizados. Cortes arranca minimizado en móvil y Materiales
-  // siempre (salvo sin 3D, que es lo único que hay), para no tapar la build. En
+  // siempre, para no tapar la build. En
   // pantallas estrechas solo cabe uno: abrir uno minimiza el otro y la selección.
   const [cortesAbierto, setCortesAbierto] = useState(() => typeof window !== 'undefined' && window.innerWidth >= 640)
-  const [matAbierto, setMatAbierto] = useState(grande)
+  const [matAbierto, setMatAbierto] = useState(false)
   // Manifiesto del atlas de entidades para los iconos (cofres, shulkers, cabezas).
   // En estado: si se leyera del visor en el render, los iconos no se pondrían al
-  // día hasta que algo repintara. Y con una build demasiado grande no hay visor.
+  // día hasta que algo repintara.
   const [manifest, setManifest] = useState<EntityManifest | null>(null)
   const [teclado,  setTeclado]  = useState(() => !sinTeclado())
   const [tactil]   = useState(() => typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches)
@@ -2237,7 +2223,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
 
   // La ayuda sale sola la primera vez que se ve el visor completo con la build ya hecha.
   useEffect(() => {
-    if (embedded || grande || !construida) return
+    if (embedded || !construida) return
     let vista = false
     try { vista = localStorage.getItem(AYUDA_KEY) === '1' } catch { /* noop */ }
     if (vista) return
@@ -2245,7 +2231,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
     // Vista ya al enseñarse: sale una sola vez aunque no se pulse Entendido
     // (se cierra la ficha, se navega a otra...). Luego, con ? o el botón.
     try { localStorage.setItem(AYUDA_KEY, '1') } catch { /* noop */ }
-  }, [embedded, grande, construida])
+  }, [embedded, construida])
 
   // Bloquear el scroll de la página con el visor a pantalla completa (la del modal
   // de la ficha o la simulada).
@@ -2388,7 +2374,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
     // Con Ctrl o Alt, nada (Ctrl+R no es reajustar). Salvo [ ] y ?, que en muchos
     // teclados (el español, en Windows con AltGr = Ctrl+Alt; en Mac con Opción) solo
     // se escriben así.
-    if (embedded || grande || e.metaKey) return
+    if (embedded || e.metaKey) return
     if ((e.ctrlKey || e.altKey) && !['[', ']', '?'].includes(e.key)) return
     const ae = document.activeElement as HTMLElement | null
     if (ae && (/^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName) || ae.isContentEditable)) return
@@ -2412,7 +2398,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
   }, [])
 
   // ── Barra: lo que no cabe va al menú "Más opciones" ──
-  const presentes: BarItem[] = grande ? [] : BAR_ORDEN.filter((k) => k !== 'vuelo' || (teclado && viewMode === 'free'))
+  const presentes: BarItem[] = BAR_ORDEN.filter((k) => k !== 'vuelo' || (teclado && viewMode === 'free'))
   const fuera = new Set(desborde ? desborde.split(',') : [])
   const enMenu = presentes.filter((k) => fuera.has(k))
   const enBarra = presentes.filter((k) => !fuera.has(k))
@@ -2649,87 +2635,78 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
         }} />
       )}
 
-      {grande ? (
-        // Fuera de la ficha la lista de materiales lleva el aviso (ver MaterialsPanel).
-        // En la ficha (16:9, a veces de 343 px en móvil) solo el aviso corto.
-        embedded ? (
-          <div className="absolute inset-0 flex flex-col items-center justify-center text-center overflow-y-auto px-4 gap-1.5">
-            <svg width={24} height={24} viewBox="0 0 24 24" fill="none" className="text-[#F4811F] shrink-0" aria-hidden="true">
-              <path d="M12 2 2 7v10l10 5 10-5V7L12 2Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"/>
-              <path d="M2 7l10 5 10-5M12 12v10" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round"/>
-            </svg>
-            <p className="text-[#F5F5F0] font-semibold text-sm">{tx.grandeTitulo}</p>
-            <p className="text-xs text-[#A1A1AA]">
-              {tx.grandeTexto(cargado.model.totalBlocks.toLocaleString(tx.locale))}
-            </p>
-          </div>
-        ) : null
-      ) : (
-        <>
-          <ViewerCanvas cargado={cargado} viewerRef={viewerRef} onReady={() => setReady(true)}
-            onRebuild={(t) => {
-              setMalla({ de: cargado, truncada: t })
-              setHojasRapidas(!!viewerRef.current?.leavesFast)
-              setHojasCaben(viewerRef.current?.fancyLeavesFit ?? true)
-            }}
-            onTap={(x, y) => tapRef.current?.(x, y)}
-            onHeading={(h) => rumboRef.current?.(h)}
-            className="absolute inset-0" style={{ width: '100%', height: '100%' }} />
+      <ViewerCanvas cargado={cargado} viewerRef={viewerRef} onReady={() => setReady(true)}
+        onRebuild={(t) => {
+          setMalla({ de: cargado, truncada: t })
+          setHojasRapidas(!!viewerRef.current?.leavesFast)
+          setHojasCaben(viewerRef.current?.fancyLeavesFit ?? true)
+        }}
+        onProgress={setAvance}
+        onTap={(x, y) => tapRef.current?.(x, y)}
+        onHeading={(h) => rumboRef.current?.(h)}
+        className="absolute inset-0" style={{ width: '100%', height: '100%' }} />
 
-          {/* Hasta la primera malla el lienzo sale vacío: que se vea que está trabajando.
-              No captura el puntero, así que la cámara ya se puede mover. */}
-          {!construida && (
-            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 pointer-events-none" role="status">
-              <div className="w-8 h-8 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin" aria-hidden="true" />
-              <span className="text-xs text-[#A1A1AA]">{tx.construyendo}</span>
-            </div>
-          )}
+      {/* Hasta la primera malla el lienzo sale vacío: que se vea que está trabajando.
+          No captura el puntero, así que la cámara ya se puede mover. */}
+      {!construida && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 pointer-events-none" role="status">
+          <div className="w-8 h-8 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin" aria-hidden="true" />
+          <span className="text-xs text-[#A1A1AA]">{tx.construyendo}</span>
+        </div>
+      )}
 
-          {/* La malla llegó al tope de caras (MAX_QUADS) y se ha cortado: avisar, o
-              parece que faltan bloques por un fallo. */}
-          {/* Abajo a la izquierda, salvo donde algo ya ocupa ese sitio: en pantalla
-              estrecha, el chip de Cortes (va encima); en la ficha, la píldora de
-              "Haz clic para explorar en 3D" abajo en el centro (va arriba, a
-              la izquierda de "Cerrar visor", y en el móvil solo la primera frase). */}
-          {truncada && (
-            <div className="absolute z-10 px-3 py-2 rounded-lg text-[11px] leading-snug text-[#F5F5F0] pointer-events-none"
-              style={{ left: 12, ...(embedded ? { top: 12 } : { bottom: (estrechoBar ? 84 : 12) + abajoCapa }),
-                       maxWidth: embedded ? 'min(420px, calc(100% - 140px))' : 'min(420px, calc(100% - 170px))',
-                       background: 'rgba(22,22,24,.94)', border: '1px solid #5A2E2E' }}>
-              {embedded
-                ? <>{tx.truncadaCorta}<span className="hidden sm:inline">{tx.truncadaCortaMas}</span></>
-                : tx.truncada}
-            </div>
-          )}
+      {/* Una build gigante aparece por partes: cuánto lleva, sin tapar lo que ya se ve. */}
+      {construida && avance < 1 && (
+        <div className="absolute left-1/2 z-10 flex items-center gap-2 px-3 py-1.5 rounded-full text-[11px] text-[#F5F5F0] pointer-events-none" role="status"
+          style={{ top: embedded ? 12 : 60, transform: 'translateX(-50%)', background: 'rgba(22,22,24,.94)', border: '1px solid #2A2A2E' }}>
+          <span className="w-3 h-3 rounded-full border-2 border-[#F4811F] border-t-transparent animate-spin" aria-hidden="true" />
+          {tx.construyendoPct(Math.floor(avance * 100))}
+        </div>
+      )}
 
-          {/* Vista integrada: hasta que se pulsa, la rueda y el dedo son de la página
-              (esta capa no los frena y el lienzo no los ve). */}
-          {embedded && !interactivo && (
-            <button type="button" onClick={() => setInteractivo(true)}
-              className={`group absolute inset-0 z-[5] flex items-end justify-center pb-4 cursor-pointer ${FOCO}`}
-              style={{ background: 'transparent', outlineOffset: -3 }}>
-              {/* Velo que oscurece un poco el borde de abajo al pasar el ratón, para
-                  que la invitación destaque sobre cualquier build. */}
-              <span aria-hidden="true" className="pointer-events-none absolute inset-0 opacity-60 transition-opacity duration-200 group-hover:opacity-100"
-                style={{ background: 'linear-gradient(to top, rgba(13,13,15,.55), rgba(13,13,15,0) 45%)' }} />
-              {construida && (
-                <span className="pointer-events-none relative flex items-center gap-2.5 pl-2 pr-4 py-1.5 rounded-full text-[13px] font-semibold text-[#F5F5F0] transition-transform duration-200 group-hover:scale-[1.04]"
-                  style={{ background: 'rgba(22,22,24,.82)', border: '1px solid rgba(244,129,31,.55)', boxShadow: '0 6px 24px rgba(0,0,0,.45)', backdropFilter: 'blur(6px)' }}>
-                  {/* Cubo: dice "3D" sin parecer un botón de recargar. */}
-                  <span className="flex items-center justify-center w-7 h-7 rounded-full" style={{ background: 'rgba(244,129,31,.16)' }}>
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#F4811F]">
-                      <path d="M12 2.8 20 7.2v9.6L12 21.2 4 16.8V7.2L12 2.8Z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"/>
-                      <path d="M4 7.2 12 11.6l8-4.4M12 11.6v9.6" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"/>
-                    </svg>
-                  </span>
-                  <span className="[@media(hover:none)]:hidden">{tx.clicExplorar}</span>
-                  <span className="hidden [@media(hover:none)]:inline">{tx.tocaExplorar}</span>
-                </span>
-              )}
-              {!construida && <span className="sr-only">{tx.explorar3d}</span>}
-            </button>
+      {/* La malla llegó al tope de caras (MAX_QUADS) y se ha cortado: avisar, o
+          parece que faltan bloques por un fallo. */}
+      {/* Abajo a la izquierda, salvo donde algo ya ocupa ese sitio: en pantalla
+          estrecha, el chip de Cortes (va encima); en la ficha, la píldora de
+          "Haz clic para explorar en 3D" abajo en el centro (va arriba, a
+          la izquierda de "Cerrar visor", y en el móvil solo la primera frase). */}
+      {truncada && (
+        <div className="absolute z-10 px-3 py-2 rounded-lg text-[11px] leading-snug text-[#F5F5F0] pointer-events-none"
+          style={{ left: 12, ...(embedded ? { top: 12 } : { bottom: (estrechoBar ? 84 : 12) + abajoCapa }),
+                   maxWidth: embedded ? 'min(420px, calc(100% - 140px))' : 'min(420px, calc(100% - 170px))',
+                   background: 'rgba(22,22,24,.94)', border: '1px solid #5A2E2E' }}>
+          {embedded
+            ? <>{tx.truncadaCorta}<span className="hidden sm:inline">{tx.truncadaCortaMas}</span></>
+            : tx.truncada}
+        </div>
+      )}
+
+      {/* Vista integrada: hasta que se pulsa, la rueda y el dedo son de la página
+          (esta capa no los frena y el lienzo no los ve). */}
+      {embedded && !interactivo && (
+        <button type="button" onClick={() => setInteractivo(true)}
+          className={`group absolute inset-0 z-[5] flex items-end justify-center pb-4 cursor-pointer ${FOCO}`}
+          style={{ background: 'transparent', outlineOffset: -3 }}>
+          {/* Velo que oscurece un poco el borde de abajo al pasar el ratón, para
+              que la invitación destaque sobre cualquier build. */}
+          <span aria-hidden="true" className="pointer-events-none absolute inset-0 opacity-60 transition-opacity duration-200 group-hover:opacity-100"
+            style={{ background: 'linear-gradient(to top, rgba(13,13,15,.55), rgba(13,13,15,0) 45%)' }} />
+          {construida && (
+            <span className="pointer-events-none relative flex items-center gap-2.5 pl-2 pr-4 py-1.5 rounded-full text-[13px] font-semibold text-[#F5F5F0] transition-transform duration-200 group-hover:scale-[1.04]"
+              style={{ background: 'rgba(22,22,24,.82)', border: '1px solid rgba(244,129,31,.55)', boxShadow: '0 6px 24px rgba(0,0,0,.45)', backdropFilter: 'blur(6px)' }}>
+              {/* Cubo: dice "3D" sin parecer un botón de recargar. */}
+              <span className="flex items-center justify-center w-7 h-7 rounded-full" style={{ background: 'rgba(244,129,31,.16)' }}>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="text-[#F4811F]">
+                  <path d="M12 2.8 20 7.2v9.6L12 21.2 4 16.8V7.2L12 2.8Z" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"/>
+                  <path d="M4 7.2 12 11.6l8-4.4M12 11.6v9.6" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round"/>
+                </svg>
+              </span>
+              <span className="[@media(hover:none)]:hidden">{tx.clicExplorar}</span>
+              <span className="hidden [@media(hover:none)]:inline">{tx.tocaExplorar}</span>
+            </span>
           )}
-        </>
+          {!construida && <span className="sr-only">{tx.explorar3d}</span>}
+        </button>
       )}
 
       {/* Barra. Una fila; lo que no cabe va al menú "Más opciones". Por encima de los
@@ -2747,18 +2724,16 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
         )}
 
         {/* Vistas (atajos 1, 2 y 3) */}
-        {!grande && (
-          <div ref={vistasRef} role="group" aria-label={tx.vista} className="flex shrink-0 rounded-xl overflow-hidden border border-[#2A2A2E]" style={{ background: '#161618' }}>
-            {(['free','iso','orto'] as ViewMode[]).map((m, i) => (
-              <button key={m} type="button" onClick={() => clickView(m)} aria-pressed={viewMode === m}
-                title={m === 'free' ? tx.vistaLibreTitulo : m === 'iso' ? tx.vistaIsoTitulo : tx.vistaOrtoTitulo}
-                className={`px-3 py-1.5 text-[13px] font-medium transition-colors whitespace-nowrap ${i > 0 ? 'border-l border-[#2A2A2E]' : ''} ${FOCO_DENTRO}`}
-                style={viewMode === m ? { background: '#F4811F', color: '#0d0d0f' } : { color: '#A1A1AA' }}>
-                {m === 'free' ? tx.libre : m === 'iso' ? tx.iso : viewMode === 'orto' ? tx.ortoNombre[ORTO_SEQ[ortoIdx]] : tx.orto}
-              </button>
-            ))}
-          </div>
-        )}
+        <div ref={vistasRef} role="group" aria-label={tx.vista} className="flex shrink-0 rounded-xl overflow-hidden border border-[#2A2A2E]" style={{ background: '#161618' }}>
+          {(['free','iso','orto'] as ViewMode[]).map((m, i) => (
+            <button key={m} type="button" onClick={() => clickView(m)} aria-pressed={viewMode === m}
+              title={m === 'free' ? tx.vistaLibreTitulo : m === 'iso' ? tx.vistaIsoTitulo : tx.vistaOrtoTitulo}
+              className={`px-3 py-1.5 text-[13px] font-medium transition-colors whitespace-nowrap ${i > 0 ? 'border-l border-[#2A2A2E]' : ''} ${FOCO_DENTRO}`}
+              style={viewMode === m ? { background: '#F4811F', color: '#0d0d0f' } : { color: '#A1A1AA' }}>
+              {m === 'free' ? tx.libre : m === 'iso' ? tx.iso : viewMode === 'orto' ? tx.ortoNombre[ORTO_SEQ[ortoIdx]] : tx.orto}
+            </button>
+          ))}
+        </div>
 
         {enBarra.map((k) => <Fragment key={k}>{boton(k, false)}</Fragment>)}
 
@@ -2786,46 +2761,42 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
           {/* Ajustes de vista: foto, fondo, suelo y texturas. Aquí, con lo que no se va
               nunca al menú: un desplegable dentro de otro no se encontraría. Con nombre
               en pantalla ancha; en el móvil, solo el icono. */}
-          {!grande && (
-            <button ref={ajBtnRef} type="button" onClick={() => setAjustesOpen((v) => !v)}
-              aria-expanded={ajustesOpen} aria-controls="visor-ajustes" aria-haspopup="dialog"
-              aria-label={ancha ? undefined : tx.ajustesVista} title={ancha ? undefined : tx.ajustesVista}
-              className={`flex items-center justify-center gap-2 rounded-lg border text-[13px] font-medium whitespace-nowrap transition-colors hover:border-[#3A3A3F] ${ancha ? 'px-3 py-1.5' : 'w-8 h-8'} ${FOCO}`}
-              style={ajustesOpen ? ON : OFF}>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                <path d="M4 7h9M17 7h3M4 17h3M11 17h9M4 12h3M11 12h9" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"/>
-                <circle cx="15" cy="7" r="2" stroke="currentColor" strokeWidth="1.7"/>
-                <circle cx="9" cy="12" r="2" stroke="currentColor" strokeWidth="1.7"/>
-                <circle cx="9" cy="17" r="2" stroke="currentColor" strokeWidth="1.7"/>
-              </svg>
-              {ancha && tx.ajustesVista}
-            </button>
-          )}
+          <button ref={ajBtnRef} type="button" onClick={() => setAjustesOpen((v) => !v)}
+            aria-expanded={ajustesOpen} aria-controls="visor-ajustes" aria-haspopup="dialog"
+            aria-label={ancha ? undefined : tx.ajustesVista} title={ancha ? undefined : tx.ajustesVista}
+            className={`flex items-center justify-center gap-2 rounded-lg border text-[13px] font-medium whitespace-nowrap transition-colors hover:border-[#3A3A3F] ${ancha ? 'px-3 py-1.5' : 'w-8 h-8'} ${FOCO}`}
+            style={ajustesOpen ? ON : OFF}>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M4 7h9M17 7h3M4 17h3M11 17h9M4 12h3M11 12h9" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round"/>
+              <circle cx="15" cy="7" r="2" stroke="currentColor" strokeWidth="1.7"/>
+              <circle cx="9" cy="12" r="2" stroke="currentColor" strokeWidth="1.7"/>
+              <circle cx="9" cy="17" r="2" stroke="currentColor" strokeWidth="1.7"/>
+            </svg>
+            {ancha && tx.ajustesVista}
+          </button>
           {/* Por encima de los paneles (va dentro de la barra, z-30) y justo detrás de su
               botón, para que Tab entre en él. Escondido y no desmontado: el selector de
               color del sistema o el de archivos pueden seguir abiertos. Se coloca
               respecto a la barra (ver ajPos). */}
-          {!grande && (
-            <div ref={ajustesRef} id="visor-ajustes" role="dialog" aria-label={tx.ajustesVista}
-              className={ajustesOpen ? 'absolute z-40 flex flex-col p-1.5 rounded-xl border border-[#2A2A2E] bg-[#161618] shadow-[0_12px_40px_rgba(0,0,0,.6)]' : 'hidden'}
-              style={{ top: ajPos?.top ?? '100%', right: ajPos?.right ?? PADX, width: ajPos?.width ?? 300, maxHeight: ajPos?.maxH,
-                       overflowY: 'auto', overscrollBehavior: 'contain', scrollbarWidth: 'thin', scrollbarColor: '#2a2a2e transparent' }}
-              // Con Tab fuera (a otro control del visor) se cierra; sin destino (el
-              // selector de archivos, otra ventana) no.
-              onBlur={(e) => {
-                const t = e.relatedTarget as Node | null
-                if (t && !ajustesRef.current?.contains(t) && !ajBtnRef.current?.contains(t)) setAjustesOpen(false)
-              }}>
-              <AjustesVista teclado={teclado} exhibicion={showcase}
-                photoBusy={photoBusy} onFoto={() => void takePhoto()}
-                fondo={fondo} onFondo={elegirFondo}
-                bgColor={bgColor} onColor={cambiaColor} onColorSerie={colorDeSerie}
-                bgImage={bgImage} onElegirImagen={() => bgImgInput.current?.click()} onQuitarImagen={clearBgImage}
-                suelo={suelo} onSuelo={toggleSuelo}
-                rt={rt} rtCargando={rtCargando} onRt={() => void toggleRt()}
-                hojas={hayHojas ? { rapidas: hojasRapidas, caben: hojasCaben, onCambia: cambiaHojas } : null} />
-            </div>
-          )}
+          <div ref={ajustesRef} id="visor-ajustes" role="dialog" aria-label={tx.ajustesVista}
+            className={ajustesOpen ? 'absolute z-40 flex flex-col p-1.5 rounded-xl border border-[#2A2A2E] bg-[#161618] shadow-[0_12px_40px_rgba(0,0,0,.6)]' : 'hidden'}
+            style={{ top: ajPos?.top ?? '100%', right: ajPos?.right ?? PADX, width: ajPos?.width ?? 300, maxHeight: ajPos?.maxH,
+                     overflowY: 'auto', overscrollBehavior: 'contain', scrollbarWidth: 'thin', scrollbarColor: '#2a2a2e transparent' }}
+            // Con Tab fuera (a otro control del visor) se cierra; sin destino (el
+            // selector de archivos, otra ventana) no.
+            onBlur={(e) => {
+              const t = e.relatedTarget as Node | null
+              if (t && !ajustesRef.current?.contains(t) && !ajBtnRef.current?.contains(t)) setAjustesOpen(false)
+            }}>
+            <AjustesVista teclado={teclado} exhibicion={showcase}
+              photoBusy={photoBusy} onFoto={() => void takePhoto()}
+              fondo={fondo} onFondo={elegirFondo}
+              bgColor={bgColor} onColor={cambiaColor} onColorSerie={colorDeSerie}
+              bgImage={bgImage} onElegirImagen={() => bgImgInput.current?.click()} onQuitarImagen={clearBgImage}
+              suelo={suelo} onSuelo={toggleSuelo}
+              rt={rt} rtCargando={rtCargando} onRt={() => void toggleRt()}
+              hojas={hayHojas ? { rapidas: hojasRapidas, caben: hojasCaben, onCambia: cambiaHojas } : null} />
+          </div>
 
           {/* Pantalla completa del navegador. En el visor ampliado de la ficha, sin la
               API (iPhone) no se enseña: la simulada sería lo mismo que ya se ve. */}
@@ -2881,7 +2852,7 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
       <div className={embedded ? 'hidden' : 'contents'}>
 
       {/* Cortes */}
-      {ready && paneles && !grande && (
+      {ready && paneles && (
         <SlicersPanel model={cargado.model} corte={corte} abierto={cortesAbierto} onAbierto={abreCortes} estrecho={estrechoBar}
           sinAlto={capaModo} abajo={izqH && !(estrechoBar && !cortesAbierto) ? 80 + abajoIzq + izqH + 8 : abajoIzq}
           arriba={picked && !invOpen && !estrechoBar && bloqueH ? 56 + bloqueH + 12 : 0}
@@ -2889,23 +2860,23 @@ export function Viewer3D({ cargado, title, onClose, embedded = false, onArchivo,
           onSoltar={() => viewerRef.current?.commitSlice()} />
       )}
 
-      {/* Materiales (con una build demasiado grande, es lo único que hay) */}
-      {paneles && (ready || grande) && <MaterialsPanel model={cargado.model} atlas={cargado.atlas} db={cargado.db}
-        entityManifest={entityManifest} abierto={matAbierto} onAbierto={abreMateriales} grande={grande}
-        oculto={estrechoBar && !grande && !!picked}
+      {/* Materiales */}
+      {paneles && ready && <MaterialsPanel model={cargado.model} atlas={cargado.atlas} db={cargado.db}
+        entityManifest={entityManifest} abierto={matAbierto} onAbierto={abreMateriales}
+        oculto={estrechoBar && !!picked}
         title={title} alcance={alcance} onAlcance={setAlcance} corte={corte} capaY={capaMat}
         capa={{ n: capaDe(capaMat), total: capaTotal }} cortado={cortado} abajo={estrechoBar ? abajoCapa : 0}
-        resaltado={resaltado} onResaltar={grande ? undefined : resaltar} />}
+        resaltado={resaltado} onResaltar={resaltar} />}
 
       {/* Capa a capa */}
-      {ready && paneles && !grande && capaModo && (
+      {ready && paneles && capaModo && (
         <CapaPanel n={capaDe(capaY)} total={capaTotal} y={capaY} hecha={hechas.has(capaY)} hechas={hechasEnRango}
           estrecho={estrechoBar} derecha={capaMedio ? 320 : 0} panelRef={capaRef}
           onIr={(n) => irACapa(rango[0] + n - 1)} onPaso={(d) => irACapa(capaYRef.current + d)} onHecha={toggleHecha} onSalir={saleCapas} />
       )}
 
       {/* Brújula: siempre, abajo a la derecha */}
-      {ready && paneles && !grande && <Brujula registra={registraRumbo} abajo={estrechoBar ? abajoCapa : 0} />}
+      {ready && paneles && <Brujula registra={registraRumbo} abajo={estrechoBar ? abajoCapa : 0} />}
 
       {/* Bloque seleccionado (clic) — se oculta mientras el inventario está abierto */}
       {ready && picked && !invOpen && <SelectedBlockPanel picked={picked} atlas={cargado.atlas} db={cargado.db}

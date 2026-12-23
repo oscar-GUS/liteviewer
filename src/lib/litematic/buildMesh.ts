@@ -44,6 +44,15 @@ export interface MeshOptions {
   compact?: boolean
   /** Tope de quads por capa de malla en toda la build (por defecto MAX_QUADS). */
   maxQuads?: number
+  /** Builds que pueden pasar del presupuesto: versiones simplificadas de los trozos (lod.ts). */
+  lod?: LodOptions
+}
+
+export interface LodOptions {
+  /** Quads exactos que se mandan sin pedirlos; si la build entera cabe, sale como siempre. */
+  exact: number
+  /** Distancia (bloques) a la cámara hasta la que va cada nivel: exacto, 1 y 2. Más allá, el 3. */
+  near: [number, number, number]
 }
 
 // Último byte de RawBuffers.lit: qué es la cara, para el sombreado de la exhibición
@@ -137,7 +146,7 @@ export interface PackedBuffers {
 export const PACK_STEPS = 896
 // Lo que un modelo puede asomar de su celda, en bloques. 65535 / 896 = 73,1 bloques:
 // un trozo de 64 y algo más de 4 por cada lado.
-const PACK_MARGIN = 4
+export const PACK_MARGIN = 4
 const PACK_MAX = 64
 
 /** Vértices que no son de ningún material (el agua que se añade a un bloque anegado). */

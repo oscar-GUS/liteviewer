@@ -54,8 +54,6 @@ const es = {
   csvCorte: 'corte',
   csvMateriales: 'materiales',
   materiales: 'Materiales',
-  demasiadoGrandeTitulo: 'Demasiado grande para verla en 3D.',
-  demasiadoGrandeTexto: (bloques: string) => `El navegador no puede dibujar ${bloques} bloques, pero aquí tienes todo lo que lleva.`,
   copiarTitulo: 'Copiar la lista (Piedra: 3 stacks + 12) para pegarla en un bloc de notas o en Discord',
   // Nombre de un bloque o ítem ("minecraft:oak_log" o "oak_log").
   nombre: displayName,
@@ -217,9 +215,8 @@ const es = {
   cerrarAmpliado: 'Cerrar el visor ampliado',
 
   // ── Lienzo y avisos ──
-  grandeTitulo: 'Build demasiado grande para previsualizar en 3D',
-  grandeTexto: (bloques: string) => `${bloques} bloques. Su lista de materiales sí se puede ver.`,
   construyendo: 'Construyendo modelo…',
+  construyendoPct: (n: number) => `Construyendo modelo… ${n} %`,
   truncadaCorta: 'Build demasiado grande: faltan caras.',
   truncadaCortaMas: ' En el visor ampliado, los cortes la enseñan por partes.',
   truncada: 'La build es demasiado grande para dibujarla entera y faltan caras. Con los cortes puedes ver cada parte entera.',
@@ -289,8 +286,6 @@ const en: TextosVisor = {
   csvCorte: 'slice',
   csvMateriales: 'materials',
   materiales: 'Materials',
-  demasiadoGrandeTitulo: 'Too big to view in 3D.',
-  demasiadoGrandeTexto: (bloques: string) => `Your browser can't render ${bloques} blocks, but here's everything it takes.`,
   copiarTitulo: 'Copy the list (Stone: 3 stacks + 12) to paste into a notepad or Discord',
   nombre: displayNameEn,
   stacks: stacksEn,
@@ -443,9 +438,8 @@ const en: TextosVisor = {
   pantallaCompleta: 'Fullscreen',
   cerrarAmpliado: 'Close the expanded viewer',
 
-  grandeTitulo: 'This build is too big to preview in 3D',
-  grandeTexto: (bloques: string) => `${bloques} blocks. You can still see its material list.`,
   construyendo: 'Building model…',
+  construyendoPct: (n: number) => `Building model… ${n}%`,
   truncadaCorta: 'Build too big: some faces are missing.',
   truncadaCortaMas: ' In the expanded viewer, slices show it piece by piece.',
   truncada: 'The build is too big to render in full and some faces are missing. Use slices to see each part complete.',
