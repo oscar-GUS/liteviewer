@@ -28,6 +28,7 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
 import { ChunkDraw, RawGeo, pullable } from './chunkDraw'
+import { Occlusion, Offscreen, depthTexture } from './occlusion'
 import { Showcase, ScQuality, lightQualityHint, HORA_MIN, HORA_MAX } from './showcase'
 import { Cercania } from './cercania'
 import { VanillaSky, HORA_NORMAL, luzDeDia } from './vanillaSky'
@@ -45,6 +46,9 @@ const BG_COLOR = 0x1c1c1f
 // rehace como mucho cada SC_SHADOW_MS (en L son ~4 M de triángulos cada vez).
 const SC_WAVES_MAX_VERTS = 24_000_000
 const SC_SHADOW_MS = 250
+// Con más triángulos que estos, la sombra se rehace en proporción menos veces mientras
+// llega la malla o cambia la hora: lleva toda la build, también lo que no se ve.
+const SC_SHADOW_TRIS = 8_000_000
 // Hora del día: lo que se ve va hacia la pedida con un suavizado exponencial (tau,
 // en ms: a los ~200 ms está al 95 %), así que arrastrar rápido no da saltos de luz.
 // Mientras cambia, la sombra del sol se rehace en cada frame (L: 2,7 ms en una RTX
@@ -56,6 +60,8 @@ const TIME_TAU = 70
 const SC_FADE_MS = 1000
 const SC_BLOOM_RAMP_MS = 450
 const SC_READY_POLL_MS = 60
+// Mientras se compilan los shaders, lo que se trabaja y lo que se deja libre cada vez.
+const SC_WARM_MS = 12
 const TIME_SHADOW_TRIS = [6_000_000, 20_000_000]
 // MSAA del showcase (ver showcaseSamples): sin él por encima de SC_MSAA_TRIS
 // triángulos; por debajo, x4 hasta SC_MSAA4_PX píxeles de lienzo y x2 si hay más.
@@ -216,6 +222,7 @@ export class SchematicViewer {
   // que solo hay un búfer por tamaño (en vez de 24 bytes por quad en cada malla).
   private quadIdx = new Map<number, THREE.BufferAttribute>()
   // Dibujo directo de los trozos de una build gigante (null: mallas de three).
+  private offscreen: Offscreen | null = null
   private direct: ChunkDraw | null = null
   private giantFrom = 0                    // GIGANTE_* de este equipo
   private todoTotal = 0                    // trozos que había por mallar al empezar la build
@@ -415,6 +422,8 @@ export class SchematicViewer {
   // luego se funde. onShowcasePrep avisa de la espera (para "Preparando…").
   private scPending = false
   private scReadyTimer: ReturnType<typeof setTimeout> | null = null
+  private scWarm: Generator<void> | null = null   // shaders por compilar (warmShowcase)
+  private scWarmAll = false                         // si ya se repasan con la malla entera
   // El fundido en curso (ver fadeSnapshot) y cuándo empezó a encenderse el bloom.
   private fadeEl: HTMLCanvasElement | null = null
   private fadeTimer: ReturnType<typeof setTimeout> | null = null
@@ -1114,6 +1123,7 @@ export class SchematicViewer {
       if (this.showcase || this.scPending) return
       this.ensureShowcase()
       this.scPending = true
+      this.scWarm = this.warmShowcase()
       // La malla con la luz por vértice, si la que hay no la lleva. Si el worker ya
       // tiene la luz, solo remalla lo que se malló sin ella.
       if (!this.deferredBuild) {
@@ -1126,6 +1136,8 @@ export class SchematicViewer {
     if (this.scPending) {
       // Aún esperando la luz: se queda como estaba.
       this.scPending = false
+      this.scWarm?.return(undefined)
+      this.scWarm = null
       if (this.scReadyTimer) { clearTimeout(this.scReadyTimer); this.scReadyTimer = null }
       this.onShowcasePrep?.(false)
       if (this.builtLight && !this.deferredBuild && !this.nightLatch) this.sendLight(false)
@@ -1152,20 +1164,79 @@ export class SchematicViewer {
     this.scheduleRender()
   }
 
-  // ¿Ha llegado ya la malla con luz entera? Si no, se vuelve a mirar al rato; si sí,
-  // se entra. `primera`: la llamada de setShowcase (si ya está, no hay "Preparando").
+  // ¿Ha llegado ya la malla con luz entera, y están los shaders? Si no, se vuelve a mirar
+  // al rato; si sí, se entra. `primera`: la llamada de setShowcase (si ya está, no hay "Preparando").
   private checkScReady = (primera = false): void => {
     this.scReadyTimer = null
     if (!this.scPending || this.disposed) return
     const lista = !this.model || (!this.deferredBuild && this.workerModel === this.model && this.meshIdle)
-    if (!lista) {
+    // Con la malla entera se repasan todos: puede haber llegado algo que antes no había. Los
+    // que ya están no cuestan nada.
+    let warm = this.warmStep()
+    if (warm && lista && !this.scWarmAll) { this.scWarmAll = true; this.scWarm = this.warmShowcase(); warm = this.warmStep() }
+    if (!lista || !warm) {
       if (primera) this.onShowcasePrep?.(true)
-      this.scReadyTimer = setTimeout(() => this.checkScReady(), SC_READY_POLL_MS)
+      this.scReadyTimer = setTimeout(() => this.checkScReady(), warm ? SC_READY_POLL_MS : SC_WARM_MS)
       return
     }
     this.scPending = false
     this.onShowcasePrep?.(false)
     this.enterShowcase()
+  }
+
+  // Compila algún shader más de los que hacen falta en exhibición; true si ya están.
+  private warmStep(): boolean {
+    const t = performance.now()
+    while (this.scWarm && performance.now() - t < SC_WARM_MS) if (this.scWarm.next().done) this.scWarm = null
+    return !this.scWarm
+  }
+
+  // Los shaders de la exhibición, uno por paso. Compilar uno bloquea la página (hasta 200 ms
+  // en Firefox) y hacen falta unos quince: juntos en el primer frame eran un tirón de un
+  // segundo. three los compila al pintar con ellos, así que se pinta cada malla, con el
+  // material que llevará, en una escena suya de un píxel.
+  private *warmShowcase(): Generator<void> {
+    this.scWarmAll = this.meshIdle
+    this.syncScWaves()
+    const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType }), r = this.renderer
+    const dry = (geo: THREE.BufferGeometry, mat: THREE.Material, shadow = false): void => {
+      const scene = new THREE.Scene(), m = new THREE.Mesh(geo, mat), prev = r.getRenderTarget()
+      m.frustumCulled = false
+      scene.add(m)
+      if (shadow) this.sc!.warmShadow(r, scene, new Set([m]))
+      else { r.setRenderTarget(rt); r.render(scene, this.perspCam); r.setRenderTarget(prev) }
+    }
+    try {
+      yield
+      // Primero, el mapa de sombras (vacío): sin él, lo que lo lee da un error al pintar.
+      this.sc!.warmShadow(r, new THREE.Scene(), new Set())
+      dry(this.sc!.sky.geometry, this.sc!.sky.material as THREE.Material)
+      yield
+      // De cada tipo de malla basta con una.
+      const kinds: (THREE.BufferGeometry | undefined)[] = []
+      this.forEachMesh((m, k) => { kinds[k] ??= m.geometry })
+      this.direct?.proxies.forEach((m, k) => { kinds[k] = m.geometry })
+      const mats = [this.scOpaque, this.scTrans, this.scEntity, this.scEmit]
+      for (let k = 0; k < KINDS; k++) {
+        const geo = kinds[k]
+        if (!geo) continue
+        dry(geo, mats[k]!)
+        yield
+        if (k !== KIND_TRANS) { dry(geo, mats[k]!, true); yield }
+      }
+      for (const g of [this.framesGroup, this.minecartsGroup, this.signGroup]) for (const o of g ? [...g.children] : []) {
+        const m = o as THREE.Mesh
+        if (!m.isMesh) continue
+        dry(m.geometry, this.litMat(m))
+        yield
+        if (g !== this.signGroup) { dry(m.geometry, this.litMat(m), true); yield }
+      }
+      if (this.floorOn && this.floor) { dry(this.floor.geometry, this.floorMaterial(true)); yield }
+      if (this.bloomPass?.enabled && this.composer) {
+        this.syncShowcaseSamples()
+        this.bloomPass.render(r, this.composer.writeBuffer, this.composer.readBuffer, 0, false)
+      }
+    } finally { rt.dispose() }
   }
 
   private enterShowcase(): void {
@@ -1312,7 +1383,7 @@ export class SchematicViewer {
       sc.setTime(this.scTimeShown)   // deja la sombra por rehacer
       this.applyScTone()
       const tris = this.vertexCount / 2
-      const cada = tris < TIME_SHADOW_TRIS[0] ? 1 : tris < TIME_SHADOW_TRIS[1] ? 2 : 3
+      const cada = tris < TIME_SHADOW_TRIS[0] ? 1 : tris < TIME_SHADOW_TRIS[1] ? 2 : Math.max(3, Math.round(tris / SC_SHADOW_TRIS))
       // Con mucha malla, la sombra no en todos los frames (la última sí).
       if (this.scTimeShown !== this.scTimeTarget && (++this.timeFrames % cada) !== 0) sc.shadowDirty = false
       sigue = this.scTimeShown !== this.scTimeTarget
@@ -1554,14 +1625,18 @@ export class SchematicViewer {
       if (!m.isMesh) continue
       const ud = m.userData as { basicMat?: THREE.Material; litMat?: THREE.Material; noCast?: boolean }
       if (lit) {
-        ud.basicMat ??= m.material as THREE.Material
-        ud.litMat ??= this.toShowcase(ud.basicMat as THREE.MeshBasicMaterial)
-        m.material = ud.litMat
+        m.material = this.litMat(m)
       } else if (ud.basicMat) {
         m.material = ud.basicMat
       }
       ud.noCast = !cast
     }
+  }
+
+  private litMat(m: THREE.Mesh): THREE.Material {
+    const ud = m.userData as { basicMat?: THREE.Material; litMat?: THREE.Material }
+    ud.basicMat ??= m.material as THREE.Material
+    return ud.litMat ??= this.toShowcase(ud.basicMat as THREE.MeshBasicMaterial)
   }
 
   // Material de exhibición de una malla de grupo. Sin el atributo `lit`: luz de
@@ -1628,7 +1703,7 @@ export class SchematicViewer {
     // `samples` y se perdía el antialias (bordes de sierra). Las muestras van según
     // la carga (syncShowcaseSamples). setSize lo deja a la medida; solo se llega a
     // usar uno de los dos (los pases no alternan).
-    const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: this.showcaseSamples() })
+    const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: this.showcaseSamples(), depthTexture: this.direct ? depthTexture(1, 1) : null })
     rt.texture.name = 'Showcase.rt'
     this.composer = new EffectComposer(this.renderer, rt)
     this.scDpr = this.scDpr || Math.min(window.devicePixelRatio, 2)
@@ -1645,6 +1720,9 @@ export class SchematicViewer {
     this.composer.addPass(this.bloomPass)
     // Tono (AgX), color y viñeta: lo último, a la pantalla.
     this.gradePass = new ShaderPass(sc.grade)
+    // Pinta en la pantalla: si cambiara los búferes, cada frame iría en uno distinto (el
+    // doble de memoria de GPU) y endHiding miraría la profundidad del anterior.
+    this.gradePass.needsSwap = false
     this.composer.addPass(this.gradePass)
     this.applyScTone()
   }
@@ -1669,10 +1747,11 @@ export class SchematicViewer {
   private syncShowcaseSamples(): void {
     const c = this.composer
     if (!c) return
-    const s = this.showcaseSamples()
-    if (c.renderTarget1.samples === s) return
-    const rt = c.renderTarget1.clone()
-    rt.samples = s
+    const s = this.showcaseSamples(), old = c.renderTarget1
+    if (old.samples === s && !!old.depthTexture === !!this.direct) return
+    // Con la build en ChunkDraw, la profundidad en una textura (ver endHiding).
+    const rt = new THREE.WebGLRenderTarget(old.width, old.height, { type: THREE.HalfFloatType, samples: s, depthTexture: this.direct ? depthTexture(old.width, old.height) : null })
+    rt.texture.name = old.texture.name
     c.reset(rt)
   }
 
@@ -2387,9 +2466,9 @@ if (hiOn > 0.5) {
   // la textura del césped (cara de arriba: sin el sombreado por cara que deshacer).
   // Escribe profundidad: por debajo tapa también el agua, el cristal y la capa
   // fantasma, que se pintan después.
-  private floorMaterial(): THREE.MeshBasicMaterial {
+  private floorMaterial(lit = this.showcase): THREE.MeshBasicMaterial {
     const params: THREE.MeshBasicMaterialParameters = { map: this.floorTex, transparent: true, depthWrite: true }
-    if (this.showcase && this.sc) {
+    if (lit && this.sc) {
       if (!this.floorLit) {
         const mat = this.sc.material('solid', params, (sh) => this.floorPatch(sh))
         const key = mat.customProgramCacheKey.bind(mat)
@@ -3708,8 +3787,13 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   private setDirect(on: boolean): void {
     if (on === !!this.direct) return
     this.direct?.dispose()
+    this.offscreen?.dispose()
+    this.offscreen = null
     this.direct = on ? new ChunkDraw(this.renderer, [0, 1, 2, 3].map((k) => this.kindMat(k)), [false, true, false, false]) : null
-    if (this.direct) this.scene.add(...this.direct.proxies)
+    if (this.direct) {
+      this.scene.add(...this.direct.proxies)
+      this.direct.occ.onStale = () => this.scheduleRender()
+    }
     for (const m of [this.opaqueMat, this.transMat, this.entityMat, this.scOpaque, this.scTrans, this.scEntity, this.scEmit]) this.syncPull(m)
     if (on && this.showcase) this.syncScWaves()
   }
@@ -3878,6 +3962,8 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   }
 
   private placeAll(): void {
+    // Al quitar capas se ve lo que tapaban, y no vale esperar a que se vuelva a mirar.
+    this.direct?.occ.reset()
     for (const rec of this.chunks.values()) this.placeChunk(rec)
   }
 
@@ -4342,13 +4428,13 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       }
     }
 
-    // Armor stands (solo cuerpo, textura wood). Centrado X/Z en (0.5,0.5) y base
-    // en y=0 → se coloca con el centro en el Pos real y los pies en Pos.y.
+    // Armor stands (solo cuerpo, textura wood). Centrado en (0,·,0) y base en y=0
+    // → se coloca con el centro en el Pos real y los pies en Pos.y.
     for (const as of (m.armorStands ?? [])) {
       const cellX = Math.floor(as.x), cellY = Math.floor(as.y), cellZ = Math.floor(as.z)
       if (cellX < sx[0] || cellX > sx[1] || cellY < sy[0] || cellY > sy[1] || cellZ < sz[0] || cellZ > sz[1]) continue
-      const ox = (as.x - cx) - 0.5, oy = as.y - cy, oz = (as.z - cz) - 0.5
-      for (const q of buildArmorStand(as.yaw, this.entityAtlas)) emitEntityQuad(q, ox, oy, oz)
+      const ox = as.x - cx, oy = as.y - cy, oz = as.z - cz
+      for (const q of buildArmorStand(as, this.entityAtlas)) emitEntityQuad(q, ox, oy, oz)
     }
 
     // Barcos (casco con textura de barco/barco-cofre). Centrado en (0,·,0) → se
@@ -4529,8 +4615,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (this.onHeading) this.emitHeading()
     if (this.cota) this.updateCota()   // topes y etiquetas de la medida, a la cámara de este frame
     if (this.endPortalMesh && live) this.drawEndPortal(performance.now())   // anima el portal antes de pintar
-    if (this.showcase && this.composer) { this.checkScSpeed(); this.renderShowcase(false) }
-    else this.renderer.render(this.scene, this.activeCam)
+    this.paint()
     // Las recién subidas vuelven a lo normal (frustum culling y las capas del corte).
     if (this.fresh.length) this.settleFresh()
     if (this.endPortalMesh && live) this.scheduleRender()                   // bucle continuo mientras haya portal
@@ -4548,6 +4633,17 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
         this.scIdleTimer = setTimeout(() => { this.scIdleTimer = null; this.scheduleRender() }, SC_IDLE_MS)
       }
     }
+  }
+
+  // Pinta el frame.
+  private paint(): void {
+    if (this.showcase && this.composer) { this.checkScSpeed(); this.renderShowcase(false); return }
+    if (!this.beginHiding()) { this.renderer.render(this.scene, this.activeCam); return }
+    const off = this.offscreen ??= new Offscreen(this.renderer), rt = off.target()
+    this.renderer.setRenderTarget(rt)
+    this.renderer.render(this.scene, this.perspCam)
+    off.show()
+    this.endHiding(rt)
   }
 
   // La versión alta se elige por el nombre de la GPU (lightQualityHint) y alguna
@@ -4603,7 +4699,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const sc = this.sc!
     sc.u.scTime.value = ((performance.now() - this.scT0) / 1000) % 3600
     if (sc.shadowDirty) {
-      if (ya || this.meshIdle || performance.now() - sc.shadowAt > SC_SHADOW_MS) this.renderScShadow()
+      if (ya || this.meshIdle || performance.now() - sc.shadowAt > SC_SHADOW_MS * Math.max(1, this.vertexCount / 2 / SC_SHADOW_TRIS)) this.renderScShadow()
       else this.scheduleRender()   // se vuelve a mirar en el frame siguiente
     }
     if (this.bloomRampAt && this.bloomPass) {
@@ -4612,7 +4708,31 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       if (k < 1) this.scheduleRender(); else this.bloomRampAt = 0
     }
     this.syncShowcaseSamples()
+    // La foto, con todo: lo tapado se sabe con uno o dos frames de retraso.
+    const hide = !ya && this.beginHiding()
     this.composer!.render()
+    if (hide) this.endHiding(this.composer!.readBuffer)
+  }
+
+  // Si el frame que se va a pintar puede dejar de dibujar lo tapado (occlusion.ts). No, si
+  // delante hay algo que escribe profundidad y deja ver a través: la capa fantasma, o el
+  // suelo visto desde debajo.
+  private beginHiding(): boolean {
+    const d = this.direct
+    if (!d || this.activeCam !== this.perspCam || !Occlusion.ok(this.renderer)) return false
+    this.perspCam.updateMatrixWorld()
+    if (this.ghostY !== null || (this.floor?.visible && this.perspCam.position.y < this.floorU.flY.value)) { d.occ.reset(); return false }
+    if (!d.occ.begin(this.perspCam, this.boundingRadius)) return false
+    d.takeSaved()
+    return d.hide = true
+  }
+
+  private endHiding(rt: THREE.WebGLRenderTarget): void {
+    const d = this.direct!
+    d.hide = false
+    // Mirar lo que hay delante solo sale caro en Firefox (leer de la GPU es una espera).
+    if (d.byRuns) d.occ.saved(d.takeSaved())
+    if (rt.depthTexture) d.occ.run(rt.depthTexture, rt.width, rt.height, this.perspCam)
   }
 
   // Mapa de sombras del sol: lo que se ve con el corte (sin lo translúcido ni el

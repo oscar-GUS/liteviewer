@@ -489,8 +489,7 @@ export class ChunkMesher {
     let geo: (MeshBuffers | null)[] = r.geo
     if (this.opts?.quadPack) {
       const h1 = layers.length / 4
-      // Lo translúcido (la capa 1) se queda en su orden, que es en el que se mezcla.
-      geo = r.geo.map((g, k) => (g && 'packed' in g ? this.packer.pack(g, layers.subarray(k * h1, (k + 1) * h1), k !== 1) : g))
+      geo = r.geo.map((g, k) => (g && 'packed' in g ? this.packer.pack(g, layers.subarray(k * h1, (k + 1) * h1)) : g))
     }
     return { id: i, box: b, geo, layers }
   }
@@ -524,7 +523,7 @@ export class ChunkMesher {
 }
 
 function bufs(g: MeshBuffers): ArrayBuffer[] {
-  if ('quadPack' in g) return [g.data.buffer, g.starts.buffer] as ArrayBuffer[]
+  if ('quadPack' in g) return [g.data.buffer, g.heads.buffer, g.layers.buffer, g.cellSec.buffer, g.secQuads.buffer, g.boxes.buffer, g.places.buffer] as ArrayBuffer[]
   const out = 'packed' in g ? [g.geo.buffer, g.col.buffer] as ArrayBuffer[] : [g.pos.buffer, g.uv.buffer, g.col.buffer, g.idx.buffer, g.pal.buffer] as ArrayBuffer[]
   if (g.lit) out.push(g.lit.buffer as ArrayBuffer)
   return out

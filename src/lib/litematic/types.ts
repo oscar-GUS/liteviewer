@@ -261,21 +261,41 @@ export interface Minecart {
   yaw: number
 }
 
-/** Armor stand (entidad): celda que ocupa y giro en Y (grados). */
+/** Giros de cada parte de un armor stand, en grados [x, y, z]. */
+export type StandPose = Record<'head' | 'body' | 'leftArm' | 'rightArm' | 'leftLeg' | 'rightLeg', number[]>
+
+/** Armor stand (entidad): celda que ocupa, giro en Y (grados), pose y qué partes enseña. */
 export interface ArmorStand {
   x: number; y: number; z: number
   yaw: number
+  pose: StandPose
+  arms: boolean
+  plate: boolean
+  small: boolean
 }
 
-/** Lee un armor stand de una entidad NBT (giro); null si no lo es. */
-export function readArmorStandMeta(e: NbtCompound): { yaw: number } | null {
+// Las de vanilla para lo que no diga el NBT (ArmorStand.DEFAULT_*_POSE).
+const STAND_POSE: Record<keyof StandPose, [string, number[]]> = {
+  head: ['Head', [0, 0, 0]], body: ['Body', [0, 0, 0]],
+  leftArm: ['LeftArm', [-10, 0, -10]], rightArm: ['RightArm', [-15, 0, 10]],
+  leftLeg: ['LeftLeg', [-1, 0, -1]], rightLeg: ['RightLeg', [1, 0, 1]],
+}
+
+/** Lee un armor stand de una entidad NBT; null si no lo es o es invisible. */
+export function readArmorStandMeta(e: NbtCompound): Omit<ArmorStand, 'x' | 'y' | 'z'> | null {
   const id = String((e.id ?? (e as Record<string, unknown>).Id ?? '')).replace('minecraft:', '')
-  if (id !== 'armor_stand') return null
-  const rot = e.Rotation as unknown
-  let yaw = 0
-  if (Array.isArray(rot) && rot.length >= 1) yaw = Number(rot[0])
-  else if (ArrayBuffer.isView(rot) && (rot as Float32Array).length >= 1) yaw = (rot as Float32Array)[0]
-  return { yaw: Number.isFinite(yaw) ? yaw : 0 }
+  if (id !== 'armor_stand' || Number(e.Invisible ?? 0)) return null
+  const nums = (v: unknown): number[] => Array.isArray(v) || ArrayBuffer.isView(v) ? Array.from(v as ArrayLike<unknown>, Number) : []
+  const yaw = nums(e.Rotation)[0] ?? 0
+  const p = (e.Pose ?? {}) as Record<string, unknown>, pose = {} as StandPose
+  for (const k of Object.keys(STAND_POSE) as (keyof StandPose)[]) {
+    const [tag, def] = STAND_POSE[k], a = nums(p[tag])
+    pose[k] = a.length === 3 && a.every(Number.isFinite) ? a : def
+  }
+  return {
+    yaw: Number.isFinite(yaw) ? yaw : 0, pose,
+    arms: !!Number(e.ShowArms ?? 0), plate: !Number(e.NoBasePlate ?? 0), small: !!Number(e.Small ?? 0),
+  }
 }
 
 // Mapa id de entidad → bloque interior que se dibuja dentro del minecart.

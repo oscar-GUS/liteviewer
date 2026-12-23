@@ -11,7 +11,7 @@
 // los normaliza al rect del atlas — así soporta texturas de cualquier tamaño.
 
 import * as THREE from 'three'
-import { BlockState } from './types'
+import { ArmorStand, BlockState, StandPose } from './types'
 import { baseName } from './blockColors'
 
 // ── Tipos compartidos con buildMesh ───────────────────────────────────────────
@@ -389,32 +389,47 @@ export function buildMinecart(yaw: number, atlas: EntityAtlas): LocalQuad[] {
 }
 
 // ── Armor stand ──────────────────────────────────────────────────────────────
-// Entidad libre (~2 bloques de alto). Modelo reconocible: base + piernas +
-// barra de cintura + hombros + cuello + cabeza, con la textura wood (64×64) y
-// los offsets de UV nativos del modelo vanilla (así los texels son opacos).
+// Entidad libre (~2 bloques de alto). El ArmorStandModel de vanilla (textura wood, 64×64),
+// ya en el espacio de los mobs: píxeles, Y hacia arriba, centrado en x=8/z=8 y mirando a
+// +Z. Cada hueso gira sobre `eje` lo que diga la pose. La armadura que lleve puesta no se
+// dibuja.
 const ARMOR_KEY = 'armor_stand/wood'
 
-interface StandBox { from: number[]; to: number[]; faces: Record<string, EntityFace> }
+interface StandBone { pose: keyof StandPose; eje: [number, number, number]; boxes: MobBox[] }
 
-function armorStandBoxes(): StandBox[] {
-  return [
-    { from: [3, 0, 3],   to: [13, 2, 13], faces: boxFaces(0, 32, 12, 1, 12, 0) }, // base (plancha)
-    { from: [5, 2, 7],   to: [7, 12, 9],  faces: boxFaces(8, 0, 2, 11, 2, 0) },   // pierna dcha
-    { from: [9, 2, 7],   to: [11, 12, 9], faces: boxFaces(40, 0, 2, 11, 2, 0) },  // pierna izq
-    { from: [4, 12, 6],  to: [12, 15, 10], faces: boxFaces(0, 26, 12, 3, 3, 0) }, // barra de cadera
-    { from: [7, 15, 7],  to: [9, 20, 9],  faces: boxFaces(8, 0, 2, 11, 2, 0) },   // columna
-    { from: [3, 20, 7],  to: [13, 23, 9], faces: boxFaces(0, 26, 12, 3, 3, 0) },  // barra de hombros
-    { from: [7, 23, 7],  to: [9, 25, 9],  faces: boxFaces(8, 0, 2, 11, 2, 0) },   // cuello
-    { from: [6, 25, 6],  to: [10, 30, 10], faces: boxFaces(0, 0, 2, 7, 2, 0) },   // cabeza
-  ]
-}
+const STAND_BONES: StandBone[] = [
+  { pose: 'head', eje: [8, 23, 8], boxes: [{ uv: [0, 0], at: [7, 23, 7], size: [2, 7, 2] }] },
+  { pose: 'body', eje: [8, 24, 8], boxes: [
+    { uv: [0, 26], at: [2, 21, 6.5], size: [12, 3, 3] },    // hombros
+    { uv: [16, 0], at: [5, 14, 7], size: [2, 7, 2] },       // los dos palos del torso
+    { uv: [48, 16], at: [9, 14, 7], size: [2, 7, 2] },
+    { uv: [0, 48], at: [4, 12, 7], size: [8, 2, 2] },       // cadera
+  ] },
+  { pose: 'rightArm', eje: [3, 22, 8], boxes: [{ uv: [24, 0], at: [1, 12, 7], size: [2, 12, 2] }] },
+  { pose: 'leftArm', eje: [13, 22, 8], boxes: [{ uv: [32, 16], at: [13, 12, 7], size: [2, 12, 2], mirror: true }] },
+  { pose: 'rightLeg', eje: [6.1, 12, 8], boxes: [{ uv: [8, 0], at: [5.1, 1, 7], size: [2, 11, 2] }] },
+  { pose: 'leftLeg', eje: [9.9, 12, 8], boxes: [{ uv: [40, 16], at: [8.9, 1, 7], size: [2, 11, 2], mirror: true }] },
+]
+const STAND_PLATE: MobBox = { uv: [0, 32], at: [2, 0, 2], size: [12, 1, 12] }
 
-/** Quads de un armor stand (espacio de celda 0-1, puede exceder 1 en Y ~2 bloques). */
-export function buildArmorStand(yaw: number, atlas: EntityAtlas): LocalQuad[] {
-  if (!atlas.has(ARMOR_KEY)) return []
-  const M = yaw ? centeredRot(new THREE.Vector3(0, 1, 0), -yaw) : new THREE.Matrix4()
-  const out: LocalQuad[] = []
-  for (const b of armorStandBoxes()) emitBox(out, ARMOR_KEY, atlas, b.from, b.to, b.faces, M)
+/** Quads de un armor stand, centrado en (0,·,0) con los pies en y=0 (~2 bloques de alto). */
+export function buildArmorStand(st: Omit<ArmorStand, 'x' | 'y' | 'z'>, atlas: EntityAtlas): LocalQuad[] {
+  const T = (x: number, y: number, z: number) => new THREE.Matrix4().makeTranslation(x, y, z)
+  // El pequeño: todo a la mitad menos la cabeza, a tres cuartos (el modelo de cría de vanilla).
+  const small = (k: number, dy: number) => T(8, dy, 8).multiply(new THREE.Matrix4().makeScale(k, k, k)).multiply(T(-8, 0, -8))
+  const boxes: MobBox[] = []
+  for (const h of STAND_BONES) {
+    if (!st.arms && (h.pose === 'leftArm' || h.pose === 'rightArm')) continue
+    // Grados de vanilla, con la Y hacia abajo: al darle la vuelta al modelo cambian de
+    // signo los giros en Y y en Z.
+    const [rx, ry, rz] = st.pose[h.pose].map((a) => (a * Math.PI) / 180), [ex, ey, ez] = h.eje
+    const m = st.small ? h.pose === 'head' ? small(0.75, -6) : small(0.5, 0) : new THREE.Matrix4()
+    m.multiply(T(ex, ey, ez)).multiply(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(rx, -ry, -rz, 'ZYX'))).multiply(T(-ex, -ey, -ez))
+    for (const b of h.boxes) boxes.push({ ...b, m: m.toArray() })
+  }
+  const out = buildMob({ tex: [64, 64], boxes }, [ARMOR_KEY], st.yaw, atlas)
+  // La plancha no gira con el soporte: siempre va con la rejilla.
+  if (st.plate) out.push(...buildMob({ tex: [64, 64], boxes: [st.small ? { ...STAND_PLATE, m: small(0.5, 0).toArray() } : STAND_PLATE] }, [ARMOR_KEY], 0, atlas))
   return out
 }
 

@@ -7,28 +7,55 @@
 // entradas usa. El vertex shader lo deshace (chunkDraw.ts): salen los mismos números que
 // había en PackedBuffers, sin redondear nada.
 //
-// Los quads van además agrupados por hacia dónde miran, y dentro de cada grupo por capa
-// en Y. Con caras de un solo lado (FrontSide), los grupos que dan la espalda a la cámara
-// no se ven nunca y ChunkDraw no los dibuja: la mitad de los vértices.
+// Los quads van además agrupados por hacia dónde miran, en cada grupo por sección de
+// 16x16x16, y dentro de eso por capa en Y. Las secciones que quedan detrás de otras
+// (occlusion.ts) no se ven, y con caras de un solo lado (FrontSide) los grupos que dan la
+// espalda a la cámara tampoco: ChunkDraw no los dibuja.
 
 import { PackedBuffers, PACK_STEPS } from './buildMesh'
 
+/** Lado de una sección, en bloques. */
+export const SEC_BITS = 4, SECTION = 1 << SEC_BITS
+/** Las cajas de las secciones van en pasos de 1/BOX_STEPS de bloque. */
+export const BOX_STEPS = 8
+/** En `places`, los bits donde empiezan la Z y la Y (la X, en los de abajo). */
+export const SEC_Z = 4, SEC_Y = 8
+/** Texels de cabecera de cada malla. */
+export const HEAD = 3
+
 /**
- * Texels de 2 x 32 bits, seguidos: `quads` quads, las formas (6 cada una), los colores
- * (2 cada uno) y, con luz, la entrada de luz de cada quad (2 por texel) y las luces (2).
+ * Texels de 2 x 32 bits, seguidos: los colores (2 cada uno, del último al primero), la
+ * cabecera, las formas (6 cada una), los quads y, con luz, la entrada de luz de cada quad
+ * (2 por texel) y las luces (2). Todo se cuenta desde la cabecera: así las dos tablas que
+ * usa cada vértice están en un sitio fijo y no hay que leer dónde empiezan.
  */
 export interface QuadBuffers {
   quadPack: true
   quads: number
   origin: [number, number, number]
   data: Uint32Array
-  /** Texel donde empiezan formas, colores y luz (0 = sin luz). */
-  at: [number, number, number]
+  /** Texel de la cabecera, y del primer quad contando desde ella. */
+  head: number
+  first: number
+  /** Capas de la malla. */
+  height: number
   /**
-   * Quad donde empieza cada capa de cada grupo: starts[g * (h + 1) + capa], y la entrada
-   * h es donde acaba el grupo.
+   * Celdas: los quads de un grupo en una sección. El primer quad de cada una, en el orden
+   * en que están; al final, una de más con donde acaba la última.
    */
-  starts: Uint32Array
+  heads: Uint32Array
+  /** De qué sección es cada celda. */
+  cellSec: Uint16Array
+  /** El quad donde empieza cada una de las 16 capas de cada celda. */
+  layers: Uint32Array
+  /** Primera celda de cada grupo (y al final, cuántas hay). */
+  groupsAt: number[]
+  /** Quads de cada sección. */
+  secQuads: Uint32Array
+  /** Caja de lo que hay en cada sección, desde `origin`: [x0, y0, z0, x1, y1, z1]. */
+  boxes: Uint16Array
+  /** Dónde cae cada sección en la malla, en secciones (SEC_*). */
+  places: Uint16Array
 }
 
 /** Grupos por dirección: los que no miran a un eje, +Y, +X, +Z, -X, -Z, -Y. Los que se ven
@@ -101,31 +128,70 @@ export class QuadPacker {
   private readonly shapes = new Dict(12)
   private readonly colors = new Dict(4)
   private readonly lights = new Dict(4)
-  private group = new Uint8Array(0)
+  private key = new Uint32Array(0)
   private readonly k12 = new Uint32Array(12)
   private readonly k4 = new Uint32Array(4)
 
-  /**
-   * layers: quad donde empieza cada una de las h capas de `g` (h + 1 entradas).
-   * sort: agrupar por dirección. Lo translúcido no: se mezcla en el orden en que va.
-   */
-  pack(g: PackedBuffers, layers: Uint32Array, sort: boolean): QuadBuffers {
+  /** layers: quad donde empieza cada una de las h capas de `g` (h + 1 entradas). */
+  pack(g: PackedBuffers, layers: Uint32Array): QuadBuffers {
     const n = g.quads, h = layers.length - 1, p = g.geo
     const p32 = new Uint32Array(p.buffer, p.byteOffset, n * 12)
     const col = new Uint32Array(g.col.buffer, g.col.byteOffset, n * 4)
     const lit = g.lit ? new Uint32Array(g.lit.buffer, g.lit.byteOffset, n * 4) : null
-    if (this.group.length < n) this.group = new Uint8Array(n)
-    const grp = this.group
-    const starts = new Uint32Array(QUAD_GROUPS * (h + 1))
-    for (let y = 0; y < h; y++) for (let q = layers[y]; q < layers[y + 1]; q++) starts[(grp[q] = sort ? groupOf(p, q * 24) : 0) * (h + 1) + y]++
-    const next = new Uint32Array(starts.length)
+    // Secciones: 8 x 8 en planta (un trozo son 4 x 4, y lo que asoma por el borde) por franja.
+    const nb = Math.ceil(h / SECTION), pb = 7 - SEC_BITS, ns = nb << (2 * pb)
+    if (this.key.length < n) this.key = new Uint32Array(n)
+    const key = this.key
+    const count = new Uint32Array(QUAD_GROUPS * ns * SECTION)
+    const sbox = new Uint16Array(ns * 6), used = new Uint8Array(ns)
+    const unit = PACK_STEPS / BOX_STEPS
+    for (let y = 0; y < h; y++) for (let q = layers[y], w = q * 24; q < layers[y + 1]; q++, w += 24) {
+      const x0 = Math.min(p[w], p[w + 6], p[w + 12], p[w + 18]), x1 = Math.max(p[w], p[w + 6], p[w + 12], p[w + 18])
+      const y0 = Math.min(p[w + 1], p[w + 7], p[w + 13], p[w + 19]), y1 = Math.max(p[w + 1], p[w + 7], p[w + 13], p[w + 19])
+      const z0 = Math.min(p[w + 2], p[w + 8], p[w + 14], p[w + 20]), z1 = Math.max(p[w + 2], p[w + 8], p[w + 14], p[w + 20])
+      const s = ((((y >> SEC_BITS) << pb) | (Math.floor(z0 / PACK_STEPS) >> SEC_BITS)) << pb) | (Math.floor(x0 / PACK_STEPS) >> SEC_BITS), b = s * 6
+      const X0 = Math.floor(x0 / unit), Y0 = Math.floor(y0 / unit), Z0 = Math.floor(z0 / unit)
+      const X1 = Math.ceil(x1 / unit), Y1 = Math.ceil(y1 / unit), Z1 = Math.ceil(z1 / unit)
+      if (!used[s]) { used[s] = 1; sbox[b] = X0; sbox[b + 1] = Y0; sbox[b + 2] = Z0; sbox[b + 3] = X1; sbox[b + 4] = Y1; sbox[b + 5] = Z1 }
+      else {
+        if (X0 < sbox[b]) sbox[b] = X0
+        if (Y0 < sbox[b + 1]) sbox[b + 1] = Y0
+        if (Z0 < sbox[b + 2]) sbox[b + 2] = Z0
+        if (X1 > sbox[b + 3]) sbox[b + 3] = X1
+        if (Y1 > sbox[b + 4]) sbox[b + 4] = Y1
+        if (Z1 > sbox[b + 5]) sbox[b + 5] = Z1
+      }
+      const gr = groupOf(p, w)
+      count[key[q] = (gr * ns + s) * SECTION + (y & (SECTION - 1))]++
+    }
+    // Las secciones que tienen algo, numeradas.
+    const boxes: number[] = [], places: number[] = [], num = new Uint16Array(ns)
+    for (let s = 0; s < ns; s++) {
+      if (!used[s]) continue
+      num[s] = places.length
+      places.push(((s >> (2 * pb)) << SEC_Y) | (((s >> pb) & ((1 << pb) - 1)) << SEC_Z) | (s & ((1 << pb) - 1)))
+      for (let k = 0; k < 6; k++) boxes.push(sbox[s * 6 + k])
+    }
+    // Dónde empieza cada capa de cada celda, y las celdas que tienen algo.
+    const heads: number[] = [], cellSec: number[] = [], rows: number[] = [], groupsAt: number[] = [], secQuads = new Uint32Array(places.length)
     let at = 0
-    for (let i = 0; i < starts.length; i++) { const c = starts[i]; starts[i] = next[i] = at; at += c }
+    for (let j = 0; j < QUAD_GROUPS * ns; j++) {
+      if (j % ns === 0) groupsAt.push(heads.length)
+      const from = at, i = j * SECTION
+      for (let y = 0; y < SECTION; y++) { const k = count[i + y]; count[i + y] = at; at += k }
+      if (at === from) continue
+      heads.push(from)
+      cellSec.push(num[j % ns])
+      secQuads[num[j % ns]] += at - from
+      for (let y = 0; y < SECTION; y++) rows.push(count[i + y])
+    }
+    groupsAt.push(heads.length)
+    heads.push(at)
 
     const { shapes, colors, lights, k12, k4 } = this
     shapes.reset(); colors.reset(); lights.reset()
     const rec = new Uint32Array(n * 2), li = lit ? new Uint32Array(n + (n & 1)) : null
-    for (let y = 0; y < h; y++) for (let q = layers[y]; q < layers[y + 1]; q++) {
+    for (let q = 0; q < n; q++) {
       const w = q * 24, d = q * 12
       const bx = Math.floor(Math.min(p[w], p[w + 6], p[w + 12], p[w + 18]) / PACK_STEPS)
       const by = Math.floor(Math.min(p[w + 1], p[w + 7], p[w + 13], p[w + 19]) / PACK_STEPS)
@@ -139,7 +205,7 @@ export class QuadPacker {
       const s = shapes.add(k12)
       for (let c = 0; c < 4; c++) k4[c] = col[q * 4 + c]
       const k = colors.add(k4)
-      const o = next[grp[q] * (h + 1) + y]++
+      const o = count[key[q]]++
       // 7 bits por eje para el bloque; la forma ocupa 5 más aquí y 16 en la otra palabra,
       // y el color 6 y 16: caben más entradas que quads tiene un trozo.
       rec[o * 2] = (bx | (by << 7) | (bz << 14) | ((s >>> 16) << 21) | ((k >>> 16) << 26)) >>> 0
@@ -149,12 +215,19 @@ export class QuadPacker {
         li[o] = lights.add(k4)
       }
     }
-    const a1 = n, a2 = a1 + shapes.n * 6, a3 = a2 + colors.n * 2, a4 = a3 + (li ? li.length / 2 : 0)
+    const a0 = colors.n * 2, a1 = a0 + HEAD, a2 = a1 + shapes.n * 6, a3 = a2 + n, a4 = a3 + (li ? li.length / 2 : 0)
     const data = new Uint32Array((a4 + lights.n * 2) * 2)
-    data.set(rec)
+    // El origen es la esquina de una celda y el centro de la build cae en medios bloques:
+    // en mitades es entero, y con 32768 de más, positivo.
+    const o2 = g.origin.map((v) => Math.round(v * 2) + 32768)
+    data.set([(o2[0] | (o2[1] << 16)) >>> 0, o2[2], a2 - a0, li ? a3 - a0 : 0, a4 - a0], a0 * 2)
+    for (let k = 0; k < colors.n; k++) for (let c = 0; c < 4; c++) data[(a0 - (k + 1) * 2) * 2 + c] = colors.words[k * 4 + c]
     data.set(shapes.words.subarray(0, shapes.n * 12), a1 * 2)
-    data.set(colors.words.subarray(0, colors.n * 4), a2 * 2)
+    data.set(rec, a2 * 2)
     if (li) { data.set(li, a3 * 2); data.set(lights.words.subarray(0, lights.n * 4), a4 * 2) }
-    return { quadPack: true, quads: n, origin: g.origin, data, at: [a1, a2, li ? a3 : 0], starts }
+    return {
+      quadPack: true, quads: n, origin: g.origin, data, head: a0, first: a2 - a0, height: h,
+      heads: new Uint32Array(heads), cellSec: new Uint16Array(cellSec), layers: new Uint32Array(rows), groupsAt, secQuads, boxes: new Uint16Array(boxes), places: new Uint16Array(places),
+    }
   }
 }

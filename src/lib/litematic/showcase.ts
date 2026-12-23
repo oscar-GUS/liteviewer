@@ -928,6 +928,22 @@ ${GLSL_LIGHT}`)
     this.u.scFog.value.set(0.045 / r, box.min.y, 2.2 / h, 0.3)
   }
 
+  private makeShadow(): SunShadow {
+    let s = this.shadow
+    if (!s) {
+      s = this.shadow = new SunShadow(SHADOW_SIZE[this.quality], this.floatOk, this.quality === 'alta')
+      this.u.scShadowDepth.value = s.target.texture
+      this.u.scShadowCmp.value = s.target.depthTexture
+    }
+    return s
+  }
+
+  /** Compila los shaders de la sombra de `casters` sin tocar el resto (el mapa se rehace al entrar). */
+  warmShadow(renderer: THREE.WebGLRenderer, scene: THREE.Scene, casters: Set<THREE.Object3D>): void {
+    this.shadowDirty = true
+    this.makeShadow().render(renderer, scene, casters)
+  }
+
   /**
    * Rehace el mapa de sombras para la caja `box` con lo que proyecta sombra. `reach`:
    * cuánto más allá de la caja llega en profundidad (lo que recibe sombra fuera).
@@ -936,12 +952,7 @@ ${GLSL_LIGHT}`)
     this.shadowDirty = false
     this.shadowAt = performance.now()
     if (box.isEmpty()) { this.u.scShadowInfo.value.w = 0; return }
-    let s = this.shadow
-    if (!s) {
-      s = this.shadow = new SunShadow(SHADOW_SIZE[this.quality], this.floatOk, this.quality === 'alta')
-      this.u.scShadowDepth.value = s.target.texture
-      this.u.scShadowCmp.value = s.target.depthTexture
-    }
+    const s = this.makeShadow()
     s.fit(box, this.u.scSunDir.value, reach)
     s.render(renderer, scene, casters)
     this.u.scShadowMat.value.copy(s.matrix)
