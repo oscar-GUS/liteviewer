@@ -16,8 +16,8 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { SchematicModel, BlockState, isAir } from './types'
 import { baseName } from './blockColors'
 import { getFaceInfo, GRASS } from './blockTextures'
-import { RawBuffers, SliceRange, LeavesMode, MeshOptions, LK_NOSHADE, movesInShowcase } from './buildMesh'
-import { ChunkMesher, ChunkOut, MesherIn, MesherOut, CHUNK_XZ, CHUNK_Y, capLayers } from './chunkMesher'
+import { SliceRange, PACK_STEPS, LeavesMode, MeshOptions, LK_NOSHADE, movesInShowcase } from './buildMesh'
+import { ChunkMesher, ChunkOut, MeshBuffers, MesherIn, MesherOut, CHUNK_XZ, CHUNK_Y, capLayers, meshBytes } from './chunkMesher'
 import { Atlas, AtlasData, strideOf } from './atlas'
 import { ModelDB, ModelsData } from './models'
 import { EntityAtlas, EntityManifest, makeEntityAtlas, buildMinecart, buildArmorStand, buildBoat, buildMob, MobModels } from './blockEntities'
@@ -27,7 +27,10 @@ import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js'
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js'
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js'
+import { ChunkDraw, RawGeo, pullable } from './chunkDraw'
+import { Occlusion, Offscreen, depthTexture } from './occlusion'
 import { Showcase, ScQuality, lightQualityHint, HORA_MIN, HORA_MAX } from './showcase'
+import { Cercania } from './cercania'
 import { VanillaSky, HORA_NORMAL, luzDeDia } from './vanillaSky'
 import { LineSegments2 } from 'three/examples/jsm/lines/LineSegments2.js'
 import { LineSegmentsGeometry } from 'three/examples/jsm/lines/LineSegmentsGeometry.js'
@@ -43,6 +46,9 @@ const BG_COLOR = 0x1c1c1f
 // rehace como mucho cada SC_SHADOW_MS (en L son ~4 M de triángulos cada vez).
 const SC_WAVES_MAX_VERTS = 24_000_000
 const SC_SHADOW_MS = 250
+// Con más triángulos que estos, la sombra se rehace en proporción menos veces mientras
+// llega la malla o cambia la hora: lleva toda la build, también lo que no se ve.
+const SC_SHADOW_TRIS = 8_000_000
 // Hora del día: lo que se ve va hacia la pedida con un suavizado exponencial (tau,
 // en ms: a los ~200 ms está al 95 %), así que arrastrar rápido no da saltos de luz.
 // Mientras cambia, la sombra del sol se rehace en cada frame (L: 2,7 ms en una RTX
@@ -54,6 +60,8 @@ const TIME_TAU = 70
 const SC_FADE_MS = 1000
 const SC_BLOOM_RAMP_MS = 450
 const SC_READY_POLL_MS = 60
+// Mientras se compilan los shaders, lo que se trabaja y lo que se deja libre cada vez.
+const SC_WARM_MS = 12
 const TIME_SHADOW_TRIS = [6_000_000, 20_000_000]
 // MSAA del showcase (ver showcaseSamples): sin él por encima de SC_MSAA_TRIS
 // triángulos; por debajo, x4 hasta SC_MSAA4_PX píxeles de lienzo y x2 si hay más.
@@ -76,7 +84,23 @@ const Y_AXIS = new THREE.Vector3(0, 1, 0)
 const FLY_TAU = 0.09
 // Velocidad del vuelo con el multiplicador a 1 (1.00×), en radios de la build por
 // segundo. Antes 0,9; dos veces un 25 % más rápido. El suavizado (FLY_TAU) no cambia.
+// Es el tope: en una build gigante serían más de mil bloques por segundo también pegado
+// a una pared, así que cerca de los bloques manda FLY_NEAR.
 const FLY_SPEED = 0.9 * 1.25 * 1.25
+// Bloques por segundo tocando un bloque; se le suma lo que haya hasta el más cercano. (En
+// Minecraft se vuela a 11 y, esprintando, a 22.) Una build pequeña no llega a notarlo.
+const FLY_NEAR = 14
+// Con la tecla puesta un rato se acelera hasta FLY_RAMP veces, para cruzar una build
+// grande por dentro o a ras de los tejados sin eternizarse: empieza a los
+// FLY_RAMP_FROM segundos y tarda FLY_RAMP_S.
+const FLY_RAMP = 3
+const FLY_RAMP_FROM = 0.8
+const FLY_RAMP_S = 2.5
+// Cada cuánto (ms) se mira lo que hay cerca, y lo que tarda (s) en notarse: al acercarse
+// se frena pronto y al alejarse se acelera poco a poco.
+const NEAR_MS = 80
+const NEAR_TAU_IN = 0.1
+const NEAR_TAU_OUT = 0.4
 // Gestos: lo que tiene que moverse el puntero (px) para que deje de ser un clic,
 // con ratón y con el dedo; ventana del doble clic/toque; duración de las
 // transiciones de cámara; y cuánto dura la inercia al soltar (constante de
@@ -142,7 +166,8 @@ const VIEW_DIR: Record<Exclude<ViewName, 'free'>, { dir: [number, number, number
 // Dirección (desde el centro) del encuadre de serie de la vista libre.
 const FREE_DIR = new THREE.Vector3(1, 0.7, 1).normalize()
 const ORIGIN = new THREE.Vector3()
-const _m4 = new THREE.Matrix4()
+const _m4 = new THREE.Matrix4(), _m4b = new THREE.Matrix4()
+const _frustum = new THREE.Frustum(), _box = new THREE.Box3(), _va = new THREE.Vector3(), _vb = new THREE.Vector3()
 
 // Orientación de una cámara que está en `dir` (desde su objetivo) con ese "arriba".
 function lookQuat(dir: THREE.Vector3, up: THREE.Vector3): THREE.Quaternion {
@@ -155,17 +180,27 @@ function lookQuat(dir: THREE.Vector3, up: THREE.Vector3): THREE.Quaternion {
 function lowestLayer(m: SchematicModel): number {
   const air = new Uint8Array(m.palette.length)
   m.palette.forEach((p, i) => { air[i] = !p || isAir(p.name) ? 1 : 0 })
-  const WL = m.width * m.length
-  for (let y = 0; y < m.height; y++) {
-    const o = y * WL
-    for (let i = 0; i < WL; i++) if (!air[m.blocks[o + i]]) return y
-  }
-  return 0
+  return m.blocks.layerRange(air)[0]
 }
 
 function reducedMotion(): boolean {
   return typeof matchMedia !== 'undefined' && matchMedia('(prefers-reduced-motion: reduce)').matches
 }
+
+// Desde cuántos quads una build es gigante para este equipo: la mallan varios workers, sus
+// trozos van en QuadBuffers y los dibuja ChunkDraw. Sale lo mismo; por debajo no compensa.
+const GIGANTE_FUERTE = 10_000_000, GIGANTE_FLOJA = 5_000_000, GIGANTE_MOVIL = 3_000_000
+// Un bloque da como mucho unos 6 quads: con menos bloques que esto no llega seguro.
+const QUADS_PER_BLOCK = 6
+
+// Tope de quads por capa de malla en el visor. Space Valkyria, el schematic más grande
+// que se ha probado (11,4 M de bloques), son 29,7 M entre las cuatro.
+// Las gigantes, que gastan ~9 bytes por quad, llegan al doble si el equipo es fuerte.
+const MAX_QUADS_VIEWER = 64_000_000, MAX_QUADS_GIGANTE = 128_000_000
+
+// Tras subir un búfer: fuera la copia de JS.
+function dropArray(this: unknown): void { (this as { array: ArrayLike<number> }).array = NO_DATA }
+const NO_DATA = new Uint8Array(0)
 
 export class SchematicViewer {
   private canvas: HTMLCanvasElement
@@ -180,6 +215,18 @@ export class SchematicViewer {
   private entityMat: THREE.MeshBasicMaterial
   // Malla de bloques por trozos (ver chunkMesher.ts) y tapa del corte en Y.
   private chunkRoot = new THREE.Group()
+  // Mallas compactas (buildMesh, PackedBuffers) y sin copia en JS tras subirlas. Las
+  // miniaturas no: captureIso las pinta en otro contexto y salen como siempre.
+  private compact = true
+  // Índices de las mallas compactas: 0,1,2,0,2,3 para cada quad, iguales en todas, así
+  // que solo hay un búfer por tamaño (en vez de 24 bytes por quad en cada malla).
+  private quadIdx = new Map<number, THREE.BufferAttribute>()
+  // Dibujo directo de los trozos de una build gigante (null: mallas de three).
+  private offscreen: Offscreen | null = null
+  private direct: ChunkDraw | null = null
+  private giantFrom = 0                    // GIGANTE_* de este equipo
+  private todoTotal = 0                    // trozos que había por mallar al empezar la build
+  private progressPct = 100
   private chunks = new Map<number, ChunkRec>()
   private capMeshes: (THREE.Mesh | null)[] = [null, null, null, null, null]
 
@@ -233,6 +280,12 @@ export class SchematicViewer {
   private slice: SliceRange = { x: [0, 0], y: [0, 0], z: [0, 0] }
 
   private worker: Worker | null = null
+  // Los demás workers del reparto, en las builds gigantes (ver share en MesherIn), lo que
+  // falta por mandarles y por dónde va cada uno: gen y seq acabados, trozos por mallar.
+  private extra: Worker[] = []
+  private share = 1
+  private outbox: [Worker, MesherIn][] = []
+  private parts: { gen: number; seq: number; todo: number; truncated: boolean; fit: boolean }[] = []
   // Sin workers, el mismo mallado por trozos en el hilo principal (más lento, pero se ve).
   private localMesher: ChunkMesher | null = null
   // Lo que el worker ya tiene guardado (undefined = aún no se le ha mandado). Se le
@@ -309,6 +362,8 @@ export class SchematicViewer {
   private itemAtlasLoading = false
   truncated = false
   onRebuild?: (truncated: boolean) => void
+  /** Por dónde va la malla de una build gigante, de 0 a 1 (1 = acabada). */
+  onProgress?: (f: number) => void
 
   // Sombra suave (AO por vértice) en la malla. La miniatura del catálogo la apaga
   // (capture.ts) para que las del catálogo no cambien de estilo.
@@ -367,6 +422,8 @@ export class SchematicViewer {
   // luego se funde. onShowcasePrep avisa de la espera (para "Preparando…").
   private scPending = false
   private scReadyTimer: ReturnType<typeof setTimeout> | null = null
+  private scWarm: Generator<void> | null = null   // shaders por compilar (warmShowcase)
+  private scWarmAll = false                         // si ya se repasan con la malla entera
   // El fundido en curso (ver fadeSnapshot) y cuándo empezó a encenderse el bloom.
   private fadeEl: HTMLCanvasElement | null = null
   private fadeTimer: ReturnType<typeof setTimeout> | null = null
@@ -400,6 +457,12 @@ export class SchematicViewer {
   private _flyVel = new THREE.Vector3()      // velocidad de vuelo actual (suavizada)
   private _flyDesired = new THREE.Vector3()  // velocidad objetivo según teclas
   private _flyMove = new THREE.Vector3()     // desplazamiento del frame
+  private flyT0 = 0          // desde cuándo hay alguna tecla de vuelo pulsada
+  private flyTop = 0         // velocidad que toca según lo que haya cerca (suavizada)
+  private flyTopGoal = 0     // la última calculada
+  private flyTopT = 0        // y cuándo
+  private near: Cercania | null = null
+  private orbitK = 1         // cuánto gira este arrastre respecto a lo normal (ver nearOrbit)
   // Gestos sobre el lienzo (ver onPtrDown). Botón izquierdo o un dedo: en vista
   // libre orbita alrededor del bloque que había bajo el puntero al empezar ('orbit')
   // o, con el vuelo activado, mira en primera persona ('look'); en iso/orto desplaza
@@ -496,9 +559,10 @@ export class SchematicViewer {
   private _hq = new THREE.Vector3()
   private _hu = new THREE.Vector3()
 
-  constructor(canvas: HTMLCanvasElement, opts?: { ao?: boolean }) {
+  constructor(canvas: HTMLCanvasElement, opts?: { ao?: boolean; capture?: boolean }) {
     THREE.ColorManagement.enabled = false
     this.ao = opts?.ao ?? true
+    this.compact = !opts?.capture
 
     this.canvas = canvas
     // Sin preserveDrawingBuffer para máximo rendimiento; captureIso usa un renderer temporal.
@@ -554,6 +618,7 @@ export class SchematicViewer {
     this.setupInput()
 
     document.addEventListener('visibilitychange', this.onVisibility)
+    canvas.addEventListener('webglcontextrestored', this.onContextRestored)
     if (typeof IntersectionObserver !== 'undefined') {
       this.io = new IntersectionObserver((entries) => {
         this.onScreen = entries[entries.length - 1].isIntersecting
@@ -579,7 +644,7 @@ export class SchematicViewer {
     if (typeof Worker !== 'undefined') {
       try {
         this.worker = new Worker(new URL('./meshWorker', import.meta.url))
-        this.worker.addEventListener('message', this.onWorkerMessage)
+        this.worker.addEventListener('message', this.onWorkerMessage(0))
       } catch {
         this.worker = null
       }
@@ -1058,6 +1123,7 @@ export class SchematicViewer {
       if (this.showcase || this.scPending) return
       this.ensureShowcase()
       this.scPending = true
+      this.scWarm = this.warmShowcase()
       // La malla con la luz por vértice, si la que hay no la lleva. Si el worker ya
       // tiene la luz, solo remalla lo que se malló sin ella.
       if (!this.deferredBuild) {
@@ -1070,6 +1136,8 @@ export class SchematicViewer {
     if (this.scPending) {
       // Aún esperando la luz: se queda como estaba.
       this.scPending = false
+      this.scWarm?.return(undefined)
+      this.scWarm = null
       if (this.scReadyTimer) { clearTimeout(this.scReadyTimer); this.scReadyTimer = null }
       this.onShowcasePrep?.(false)
       if (this.builtLight && !this.deferredBuild && !this.nightLatch) this.sendLight(false)
@@ -1096,20 +1164,79 @@ export class SchematicViewer {
     this.scheduleRender()
   }
 
-  // ¿Ha llegado ya la malla con luz entera? Si no, se vuelve a mirar al rato; si sí,
-  // se entra. `primera`: la llamada de setShowcase (si ya está, no hay "Preparando").
+  // ¿Ha llegado ya la malla con luz entera, y están los shaders? Si no, se vuelve a mirar
+  // al rato; si sí, se entra. `primera`: la llamada de setShowcase (si ya está, no hay "Preparando").
   private checkScReady = (primera = false): void => {
     this.scReadyTimer = null
     if (!this.scPending || this.disposed) return
     const lista = !this.model || (!this.deferredBuild && this.workerModel === this.model && this.meshIdle)
-    if (!lista) {
+    // Con la malla entera se repasan todos: puede haber llegado algo que antes no había. Los
+    // que ya están no cuestan nada.
+    let warm = this.warmStep()
+    if (warm && lista && !this.scWarmAll) { this.scWarmAll = true; this.scWarm = this.warmShowcase(); warm = this.warmStep() }
+    if (!lista || !warm) {
       if (primera) this.onShowcasePrep?.(true)
-      this.scReadyTimer = setTimeout(() => this.checkScReady(), SC_READY_POLL_MS)
+      this.scReadyTimer = setTimeout(() => this.checkScReady(), warm ? SC_READY_POLL_MS : SC_WARM_MS)
       return
     }
     this.scPending = false
     this.onShowcasePrep?.(false)
     this.enterShowcase()
+  }
+
+  // Compila algún shader más de los que hacen falta en exhibición; true si ya están.
+  private warmStep(): boolean {
+    const t = performance.now()
+    while (this.scWarm && performance.now() - t < SC_WARM_MS) if (this.scWarm.next().done) this.scWarm = null
+    return !this.scWarm
+  }
+
+  // Los shaders de la exhibición, uno por paso. Compilar uno bloquea la página (hasta 200 ms
+  // en Firefox) y hacen falta unos quince: juntos en el primer frame eran un tirón de un
+  // segundo. three los compila al pintar con ellos, así que se pinta cada malla, con el
+  // material que llevará, en una escena suya de un píxel.
+  private *warmShowcase(): Generator<void> {
+    this.scWarmAll = this.meshIdle
+    this.syncScWaves()
+    const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType }), r = this.renderer
+    const dry = (geo: THREE.BufferGeometry, mat: THREE.Material, shadow = false): void => {
+      const scene = new THREE.Scene(), m = new THREE.Mesh(geo, mat), prev = r.getRenderTarget()
+      m.frustumCulled = false
+      scene.add(m)
+      if (shadow) this.sc!.warmShadow(r, scene, new Set([m]))
+      else { r.setRenderTarget(rt); r.render(scene, this.perspCam); r.setRenderTarget(prev) }
+    }
+    try {
+      yield
+      // Primero, el mapa de sombras (vacío): sin él, lo que lo lee da un error al pintar.
+      this.sc!.warmShadow(r, new THREE.Scene(), new Set())
+      dry(this.sc!.sky.geometry, this.sc!.sky.material as THREE.Material)
+      yield
+      // De cada tipo de malla basta con una.
+      const kinds: (THREE.BufferGeometry | undefined)[] = []
+      this.forEachMesh((m, k) => { kinds[k] ??= m.geometry })
+      this.direct?.proxies.forEach((m, k) => { kinds[k] = m.geometry })
+      const mats = [this.scOpaque, this.scTrans, this.scEntity, this.scEmit]
+      for (let k = 0; k < KINDS; k++) {
+        const geo = kinds[k]
+        if (!geo) continue
+        dry(geo, mats[k]!)
+        yield
+        if (k !== KIND_TRANS) { dry(geo, mats[k]!, true); yield }
+      }
+      for (const g of [this.framesGroup, this.minecartsGroup, this.signGroup]) for (const o of g ? [...g.children] : []) {
+        const m = o as THREE.Mesh
+        if (!m.isMesh) continue
+        dry(m.geometry, this.litMat(m))
+        yield
+        if (g !== this.signGroup) { dry(m.geometry, this.litMat(m), true); yield }
+      }
+      if (this.floorOn && this.floor) { dry(this.floor.geometry, this.floorMaterial(true)); yield }
+      if (this.bloomPass?.enabled && this.composer) {
+        this.syncShowcaseSamples()
+        this.bloomPass.render(r, this.composer.writeBuffer, this.composer.readBuffer, 0, false)
+      }
+    } finally { rt.dispose() }
   }
 
   private enterShowcase(): void {
@@ -1256,7 +1383,7 @@ export class SchematicViewer {
       sc.setTime(this.scTimeShown)   // deja la sombra por rehacer
       this.applyScTone()
       const tris = this.vertexCount / 2
-      const cada = tris < TIME_SHADOW_TRIS[0] ? 1 : tris < TIME_SHADOW_TRIS[1] ? 2 : 3
+      const cada = tris < TIME_SHADOW_TRIS[0] ? 1 : tris < TIME_SHADOW_TRIS[1] ? 2 : Math.max(3, Math.round(tris / SC_SHADOW_TRIS))
       // Con mucha malla, la sombra no en todos los frames (la última sí).
       if (this.scTimeShown !== this.scTimeTarget && (++this.timeFrames % cada) !== 0) sc.shadowDirty = false
       sigue = this.scTimeShown !== this.scTimeTarget
@@ -1287,6 +1414,7 @@ export class SchematicViewer {
   // El vaivén de hojas y plantas, solo si la build no es enorme.
   private syncScWaves(): void {
     this.sc?.setWaves(this.vertexCount <= SC_WAVES_MAX_VERTS)
+    if (this.direct) this.direct.waves = !!this.sc?.waving
   }
 
   // Todas las mallas de bloques: las de los trozos y las de la tapa del corte.
@@ -1477,6 +1605,7 @@ export class SchematicViewer {
   private swapShowcaseMaterials(lit: boolean): void {
     // matFor/kindMat ya miran this.showcase, que se cambia antes de llamar aquí.
     this.forEachMesh((m, k) => { m.material = this.kindMat(k) })
+    this.direct?.proxies.forEach((m, k) => { m.material = this.kindMat(k) })
     this.litGroup(this.framesGroup, lit)
     this.litGroup(this.minecartsGroup, lit)
     this.litGroup(this.signGroup, lit, false)
@@ -1496,14 +1625,18 @@ export class SchematicViewer {
       if (!m.isMesh) continue
       const ud = m.userData as { basicMat?: THREE.Material; litMat?: THREE.Material; noCast?: boolean }
       if (lit) {
-        ud.basicMat ??= m.material as THREE.Material
-        ud.litMat ??= this.toShowcase(ud.basicMat as THREE.MeshBasicMaterial)
-        m.material = ud.litMat
+        m.material = this.litMat(m)
       } else if (ud.basicMat) {
         m.material = ud.basicMat
       }
       ud.noCast = !cast
     }
+  }
+
+  private litMat(m: THREE.Mesh): THREE.Material {
+    const ud = m.userData as { basicMat?: THREE.Material; litMat?: THREE.Material }
+    ud.basicMat ??= m.material as THREE.Material
+    return ud.litMat ??= this.toShowcase(ud.basicMat as THREE.MeshBasicMaterial)
   }
 
   // Material de exhibición de una malla de grupo. Sin el atributo `lit`: luz de
@@ -1559,6 +1692,7 @@ export class SchematicViewer {
     // polygonOffset: lo que da luz va un pelín por delante, contra el z-fighting de
     // los bloques planos coplanares (los líquenes luminosos parpadeaban).
     this.scEmit = sc.material('emit', { vertexColors: true, alphaTest: 0.5, clippingPlanes: cp, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }, this.hlPatch)
+    for (const m of [this.scOpaque, this.scTrans, this.scEntity, this.scEmit]) this.syncPull(pullable(m))
     this.syncLitMaps()
   }
 
@@ -1569,7 +1703,7 @@ export class SchematicViewer {
     // `samples` y se perdía el antialias (bordes de sierra). Las muestras van según
     // la carga (syncShowcaseSamples). setSize lo deja a la medida; solo se llega a
     // usar uno de los dos (los pases no alternan).
-    const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: this.showcaseSamples() })
+    const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: this.showcaseSamples(), depthTexture: this.direct ? depthTexture(1, 1) : null })
     rt.texture.name = 'Showcase.rt'
     this.composer = new EffectComposer(this.renderer, rt)
     this.scDpr = this.scDpr || Math.min(window.devicePixelRatio, 2)
@@ -1586,6 +1720,9 @@ export class SchematicViewer {
     this.composer.addPass(this.bloomPass)
     // Tono (AgX), color y viñeta: lo último, a la pantalla.
     this.gradePass = new ShaderPass(sc.grade)
+    // Pinta en la pantalla: si cambiara los búferes, cada frame iría en uno distinto (el
+    // doble de memoria de GPU) y endHiding miraría la profundidad del anterior.
+    this.gradePass.needsSwap = false
     this.composer.addPass(this.gradePass)
     this.applyScTone()
   }
@@ -1610,10 +1747,11 @@ export class SchematicViewer {
   private syncShowcaseSamples(): void {
     const c = this.composer
     if (!c) return
-    const s = this.showcaseSamples()
-    if (c.renderTarget1.samples === s) return
-    const rt = c.renderTarget1.clone()
-    rt.samples = s
+    const s = this.showcaseSamples(), old = c.renderTarget1
+    if (old.samples === s && !!old.depthTexture === !!this.direct) return
+    // Con la build en ChunkDraw, la profundidad en una textura (ver endHiding).
+    const rt = new THREE.WebGLRenderTarget(old.width, old.height, { type: THREE.HalfFloatType, samples: s, depthTexture: this.direct ? depthTexture(old.width, old.height) : null })
+    rt.texture.name = old.texture.name
     c.reset(rt)
   }
 
@@ -1765,8 +1903,12 @@ export class SchematicViewer {
       -((clientY - rect.top) / rect.height) * 2 + 1,
     )
     this.raycaster.setFromCamera(this.pickNdc, this.activeCam)
+    return this.rayHit(this.raycaster.ray)
+  }
+
+  private rayHit(ray: THREE.Ray): { x: number; y: number; z: number; state: BlockState; point: THREE.Vector3 } | null {
+    if (!this.model) return null
     const { width: W, height: H, length: L, blocks, palette } = this.model
-    const ray = this.raycaster.ray
     // Origen/dirección en coords de rejilla (el mesh está centrado en el origen).
     const o = [ray.origin.x + W / 2, ray.origin.y + H / 2, ray.origin.z + L / 2]
     const d = [ray.direction.x, ray.direction.y, ray.direction.z]
@@ -1802,7 +1944,7 @@ export class SchematicViewer {
     let tCell = tEnter   // distancia a la que el rayo entra en la celda actual
     for (let i = 0; i <= W + H + L; i++) {
       if (cx >= sx[0] && cx <= sx[1] && cy >= sy[0] && cy <= sy[1] && cz >= sz[0] && cz <= sz[1]) {
-        const state = palette[blocks[(cy * L + cz) * W + cx]]
+        const state = palette[blocks.get(cx, cy, cz)]
         if (state && !isAir(state.name)) return { x: cx, y: cy, z: cz, state, point: ray.at(tCell, new THREE.Vector3()) }
       }
       if (tMaxX < tMaxY && tMaxX < tMaxZ) { cx += stepX; if (cx < 0 || cx >= W) break; tCell = tMaxX; tMaxX += tDeltaX }
@@ -1866,7 +2008,7 @@ export class SchematicViewer {
     }
 
     for (const [cell, sign] of model.signs) {
-      const bs = model.palette[model.blocks[cell]]
+      const bs = model.palette[model.blocks.at(cell)]
       if (!bs) continue
       const x = cell % W
       const z = Math.floor(cell / W) % L
@@ -2052,14 +2194,15 @@ export class SchematicViewer {
       const g = o.geo[k]
       let m = this.ghostMeshes[k]
       if (!g) {
-        if (m) { m.geometry.dispose(); this.chunkRoot.remove(m); this.ghostMeshes[k] = null }
+        if (m) { this.freeGeo(m.geometry); this.chunkRoot.remove(m); this.ghostMeshes[k] = null }
         continue
       }
       const geo = this.rawToGeo(g, [s.x[0], o.y, s.z[0], s.x[1], o.y, s.z[1]])
-      if (m) { m.geometry.dispose(); m.geometry = geo }
+      if (m) this.swapGeo(m, geo)
       else {
         m = new THREE.Mesh(geo, k === KIND_ENTITY ? this.ghostEntMat : this.ghostMat)
         m.matrixAutoUpdate = false
+        this.placeGeo(m)
         // Lo primero de lo transparente (todo lo opaco va antes): el agua o el
         // cristal de la capa de encima se mezclan sobre ella y no al revés.
         m.renderOrder = 0.25
@@ -2073,7 +2216,7 @@ export class SchematicViewer {
   private disposeGhost(): void {
     for (let k = 0; k < this.ghostMeshes.length; k++) {
       const m = this.ghostMeshes[k]
-      if (m) { m.geometry.dispose(); this.chunkRoot.remove(m); this.ghostMeshes[k] = null }
+      if (m) { this.freeGeo(m.geometry); this.chunkRoot.remove(m); this.ghostMeshes[k] = null }
     }
   }
 
@@ -2100,6 +2243,7 @@ export class SchematicViewer {
     mat.onBeforeCompile = (sh) => { this.hlPatch(sh); this.lvPatch(sh) }
     mat.customProgramCacheKey = () => 'lv-resaltar-noche'
     this.lvDefaults(mat)
+    pullable(mat)
   }
 
   // Sin el atributo `lit` (malla sin luz, marcos, vagonetas...): luz de cielo plena,
@@ -2158,6 +2302,15 @@ vec3 lvLuz() {
     const u = this.hiUniforms
     sh.uniforms.hiOn = u.hiOn
     sh.uniforms.hiMask = u.hiMask
+    // Con antialias, en una cara más pequeña que un píxel la UV se calculaba en el centro
+    // del píxel, fuera de la cara: caía en otra textura del atlas, a veces transparente, y
+    // de lejos se veía el suelo a través de los bloques. `centroid` la saca de dentro.
+    // La miniatura se queda como estaba.
+    if (this.compact) {
+      const uv = (c: string) => c.replace('varying vec2 vMapUv', 'centroid varying vec2 vMapUv')
+      sh.vertexShader = sh.vertexShader.replace('#include <uv_pars_vertex>', uv(THREE.ShaderChunk.uv_pars_vertex))
+      sh.fragmentShader = sh.fragmentShader.replace('#include <uv_pars_fragment>', uv(THREE.ShaderChunk.uv_pars_fragment))
+    }
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', `#include <common>
 attribute float palIdx;
@@ -2313,9 +2466,9 @@ if (hiOn > 0.5) {
   // la textura del césped (cara de arriba: sin el sombreado por cara que deshacer).
   // Escribe profundidad: por debajo tapa también el agua, el cristal y la capa
   // fantasma, que se pintan después.
-  private floorMaterial(): THREE.MeshBasicMaterial {
+  private floorMaterial(lit = this.showcase): THREE.MeshBasicMaterial {
     const params: THREE.MeshBasicMaterialParameters = { map: this.floorTex, transparent: true, depthWrite: true }
-    if (this.showcase && this.sc) {
+    if (lit && this.sc) {
       if (!this.floorLit) {
         const mat = this.sc.material('solid', params, (sh) => this.floorPatch(sh))
         const key = mat.customProgramCacheKey.bind(mat)
@@ -2773,7 +2926,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     this.forEachMesh((m) => {
       if (!m.visible) return
       const g = m.geometry
-      const idx = g.index?.count ?? 0
+      const idx = (g.userData.quads as number) * 6
       n += (Math.min(g.drawRange.count, idx - g.drawRange.start) / 6) * 4
     })
     return n
@@ -2784,15 +2937,13 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     // Una vez cada búfer: las dos mallas de lo translúcido de la tapa los comparten.
     const seen = new Set<unknown>()
     let n = 0
-    const add = (a: THREE.BufferAttribute | THREE.InterleavedBufferAttribute | null) => {
-      if (!a || seen.has(a)) return
-      seen.add(a)
-      n += (a as THREE.BufferAttribute).array.byteLength
-    }
+    for (const a of this.quadIdx.values()) n += a.array.byteLength
+    if (this.direct) n += this.direct.bytes
     this.forEachMesh((m) => {
       const g = m.geometry
-      for (const a of Object.values(g.attributes)) add(a)
-      add(g.index)
+      if (g.userData.raw || seen.has(g.attributes.position)) return
+      seen.add(g.attributes.position)
+      n += g.userData.bytes as number
     })
     return n
   }
@@ -2822,6 +2973,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (this.deferredBuild) { clearTimeout(this.deferredBuild); this.deferredBuild = null }
     this.io?.disconnect()
     document.removeEventListener('visibilitychange', this.onVisibility)
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored)
     this.disposeEndPortal()
     this.disposeItemFrames()
     this.disposeMinecarts()
@@ -2838,7 +2990,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     this.canvas.removeEventListener('pointermove', this.onPtrMove)
     this.canvas.removeEventListener('pointerup', this.onPtrUp)
     this.canvas.removeEventListener('pointercancel', this.onPtrUp)
-    this.canvas.removeEventListener('wheel', this.onWheel)
+    this.canvas.removeEventListener('wheel', this.onWheel, { capture: true })
     this.canvas.removeEventListener('pointerenter', this.onPtrEnter)
     this.canvas.removeEventListener('pointerleave', this.onPtrLeave)
     this.canvas.removeEventListener('contextmenu', this.onContextMenu)
@@ -2849,12 +3001,17 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     this.controls.dispose()
     this.onTap = undefined
     this.onRebuild = undefined
+    this.onProgress = undefined
     this.worker?.terminate()
     this.worker = null
+    for (const w of this.extra) w.terminate()
+    this.extra = []
+    this.outbox = []
     // Sin worker seguiría mallando a ratos en el hilo principal hasta acabar la build.
     this.localMesher?.stop()
     this.localMesher = null
     this.clearChunks()
+    this.setDirect(false)
     if (this.highlight) { this.highlight.geometry.dispose(); this.scene.remove(this.highlight) }
     if (this.highlightPair) { this.highlightPair.geometry.dispose(); this.scene.remove(this.highlightPair) }
     this.highlightMat.dispose()
@@ -2963,7 +3120,8 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     this.canvas.addEventListener('pointermove', this.onPtrMove)
     this.canvas.addEventListener('pointerup', this.onPtrUp)
     this.canvas.addEventListener('pointercancel', this.onPtrUp)
-    this.canvas.addEventListener('wheel', this.onWheel, { passive: true })
+    // En la captura: antes que OrbitControls, que es quien acerca.
+    this.canvas.addEventListener('wheel', this.onWheel, { passive: true, capture: true })
     this.canvas.addEventListener('contextmenu', this.onContextMenu)
     window.addEventListener('keydown', this.onKeyDown)
     window.addEventListener('keyup', this.onKeyUp)
@@ -2978,7 +3136,43 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   private onContextMenu = (e: Event): void => { e.preventDefault() }   // el derecho gira
 
   // Coger la cámara (o mover la rueda) corta la transición que esté en curso.
-  private onWheel = (): void => { this.camTween = null }
+  private onWheel = (e: WheelEvent): void => {
+    this.camTween = null
+    this.retarget(e.clientX, e.clientY, Math.min(12, this.boundingRadius))
+  }
+
+  /** Bloques que hay de la cámara libre al más cercano de los que se ven. */
+  private clearance(): number {
+    const m = this.model
+    if (!m) return Infinity
+    if (this.near?.model !== m) this.near = new Cercania(m)
+    const p = this.perspCam.position
+    return this.near.distancia(p.x + m.width / 2, p.y + m.height / 2, p.z + m.length / 2, this.slice)
+  }
+
+  // La rueda, el pellizco y desplazar avanzan en proporción a lo lejos que esté el
+  // objetivo de la cámara. Ese objetivo se quedaba a la distancia del encuadre inicial
+  // aunque se hubiera volado hasta una pared (en una build gigante, cada paso de rueda
+  // eran más de cien bloques), así que antes de cada gesto se pone a la altura de lo que
+  // hay bajo el puntero o, si es cielo, de lo más cercano. La vista no cambia.
+  // En exhibición con el giro puesto, no: el objetivo es el eje.
+  private retarget(clientX: number, clientY: number, min: number): void {
+    if (this.view !== 'free' || !this.model || this.controls.autoRotate) return
+    const cam = this.perspCam.position, t = this.controls.target
+    const fwd = new THREE.Vector3().subVectors(t, cam).normalize()
+    const hit = this.castRay(clientX, clientY)
+    const d = hit ? hit.point.sub(cam).dot(fwd) : this.clearance()
+    if (!Number.isFinite(d)) return
+    t.copy(cam).addScaledVector(fwd, Math.max(min, d))
+  }
+
+  // El derecho gira alrededor del centro de la build. En una gigante, con la cámara
+  // junto a los bloques, un gesto pequeño la mandaba a cientos de bloques: cuanto más
+  // cerca de ellos y más lejos del centro, menos gira.
+  private nearOrbit(): number {
+    const brazo = this.perspCam.position.distanceTo(this.pivot)
+    return Math.min(1, Math.max(0.15, (this.clearance() + 40) / Math.max(1, brazo * 0.35)))
+  }
 
   private onPtrDown = (e: PointerEvent): void => {
     this.camTween = null
@@ -2988,6 +3182,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (this.ptrs.size > 1) {
       // Segundo dedo: zoom y desplazar (OrbitControls). El giro de un dedo se corta y
       // no vuelve hasta levantarlos todos, o daría un salto al soltar uno.
+      this.retarget((e.clientX + this.lookPX) / 2, (e.clientY + this.lookPY) / 2, Math.min(12, this.boundingRadius))
       if (this.gesture) { this.gesture.multi = true; this.gesture.mode = 'other' }
       this.orbitVel.yaw = this.orbitVel.pitch = 0
       this.lookVel.yaw = this.lookVel.pitch = 0
@@ -3002,6 +3197,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       : e.button === 0 ? (libre ? 'look' : 'pan')
       : e.button === 2 ? (libre && !e.shiftKey ? 'orbit' : 'pan')
       : 'other'
+    if (e.button === 1 || mode === 'pan') this.retarget(e.clientX, e.clientY, 2)
     this.gesture = { id: e.pointerId, x0: e.clientX, y0: e.clientY, t0: performance.now(), touch, button: e.button, moved: false, multi: false, mode }
     this.lookPX = e.clientX; this.lookPY = e.clientY
     // Agarrar corta la inercia que hubiera.
@@ -3017,7 +3213,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       // Hasta pasar el umbral sigue siendo un clic.
       if (Math.hypot(e.clientX - g.x0, e.clientY - g.y0) < (g.touch ? DRAG_PX_TOUCH : DRAG_PX)) return
       g.moved = true
-      if (g.mode === 'orbit') this.centerPivot()
+      if (g.mode === 'orbit') { this.centerPivot(); this.orbitK = this.nearOrbit() }
       this.updateCursor()
     }
     if (g.mode === 'other') return
@@ -3136,7 +3332,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   // gira la build a la derecha; hacia abajo, la cámara sube. Un arrastre de toda la
   // altura del lienzo son unos 290°.
   private orbitBy(dx: number, dy: number): void {
-    const sens = (Math.PI * 1.6) / Math.max(300, this.canvas.clientHeight)
+    const sens = (Math.PI * 1.6) / Math.max(300, this.canvas.clientHeight) * this.orbitK
     const yaw = -dx * sens, pitch = -dy * sens
     this.applyOrbit(yaw, pitch)
     this.trackVel(this.orbitVel, yaw, pitch)
@@ -3209,7 +3405,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const k = this.flyKey(e)
     if (!k) return
     if (k === 'w' || k === 'a' || k === 's' || k === 'd' || k === 'up') e.preventDefault()
-    if (this.keys.size === 0) this.lastFlyT = performance.now()                            // primer tecla → resetea dt
+    if (this.keys.size === 0) this.lastFlyT = this.flyT0 = performance.now()               // primer tecla → resetea dt
     this.keys.add(k)
     this.scheduleRender()
   }
@@ -3223,7 +3419,8 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
 
   // Integra el movimiento por teclado: avanza cámara + target juntos según la
   // orientación actual (W/S adelante-atrás, A/D laterales, Espacio/Shift sube-baja).
-  // Solo en vista libre; velocidad escalada al tamaño del modelo.
+  // Solo en vista libre; velocidad según lo que haya cerca y, de tope, el tamaño del
+  // modelo (ver flyLimit).
   // Devuelve true mientras la cámara siga moviéndose (teclas pulsadas o deslizándose),
   // para que el bucle de render continúe hasta que la velocidad decaiga a cero.
   private updateFly(): boolean {
@@ -3249,15 +3446,17 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     // Mayús es bajar, salvo mientras desplaza con Mayús + derecho.
     if (this.keys.has('down') && this.gesture?.mode !== 'pan') this._flyDesired.addScaledVector(Y_AXIS, -1)
     if (this._flyDesired.lengthSq() > 0) {
-      this._flyDesired.normalize().multiplyScalar(this.boundingRadius * FLY_SPEED * this.flySpeedMul)
+      this._flyDesired.normalize()
+      this._flyDesired.multiplyScalar(this.flyLimit(this._flyDesired, now, dt) * this.flySpeedMul)
     }
 
     // Suavizado exponencial (independiente del framerate) hacia la velocidad objetivo.
     const smooth = 1 - Math.exp(-dt / FLY_TAU)
     this._flyVel.lerp(this._flyDesired, smooth)
 
-    // Umbral de parada relativo al tamaño del modelo (mismo tacto en todos los tamaños).
-    const stopSq = (this.boundingRadius * 1e-3) ** 2
+    // Umbral de parada relativo al tamaño del modelo (mismo tacto en todos los tamaños),
+    // con tope: en una gigante, cerca de los bloques, se vería parar de golpe.
+    const stopSq = (Math.min(100, this.boundingRadius) * 1e-3) ** 2
     if (this._flyVel.lengthSq() < stopSq && this._flyDesired.lengthSq() === 0) {
       this._flyVel.set(0, 0, 0)
       return false
@@ -3267,6 +3466,26 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     cam.position.add(this._flyMove)
     this.controls.target.add(this._flyMove)   // mover ambos mantiene el offset → se sigue pudiendo orbitar
     return true
+  }
+
+  // Bloques por segundo que tocan volando hacia `dir` (normalizada). Lo que hay hasta el
+  // bloque más cercano marca el paso, el rato con la tecla puesta lo sube y lo que hay
+  // justo delante lo baja: se llega a una pared frenando, no de golpe.
+  private flyLimit(dir: THREE.Vector3, now: number, dt: number): number {
+    const max = this.boundingRadius * FLY_SPEED
+    if (max <= FLY_NEAR) return max
+    const arranca = now - this.flyTopT > 400   // venía parada: sin nada que suavizar
+    if (now - this.flyTopT >= NEAR_MS) {
+      this.flyTopT = now
+      const rato = Math.min(1, Math.max(0, ((now - this.flyT0) / 1000 - FLY_RAMP_FROM) / FLY_RAMP_S))
+      const paso = (FLY_NEAR + this.clearance()) * (1 + (FLY_RAMP - 1) * rato)
+      const cam = this.perspCam.position
+      const hit = this.rayHit(new THREE.Ray(cam.clone(), dir.clone()))
+      this.flyTopGoal = Math.min(max, paso, hit ? FLY_NEAR + hit.point.distanceTo(cam) : Infinity)
+    }
+    if (arranca) this.flyTop = this.flyTopGoal
+    else this.flyTop += (this.flyTopGoal - this.flyTop) * (1 - Math.exp(-dt / (this.flyTopGoal < this.flyTop ? NEAR_TAU_IN : NEAR_TAU_OUT)))
+    return this.flyTop
   }
 
   /** Solicita un frame si no hay uno pendiente ya. */
@@ -3321,14 +3540,80 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   }
 
   // ── Mallado por trozos (worker) ─────────────────────────────────────────────
-  private onWorkerMessage = (e: MessageEvent<MesherOut>): void => { this.onMesherOut(e.data) }
+  private onWorkerMessage = (i: number) => (e: MessageEvent<MesherOut>): void => {
+    const o = e.data
+    if (this.share > 1 && (o.type === 'chunks' || o.type === 'done')) {
+      // Lo de todos junto: la build está cuando ha acabado el último.
+      if (i >= this.share) return
+      const p = this.parts[i]
+      if (o.type === 'chunks') {
+        p.todo = o.todo
+        o.todo = this.parts.reduce((a, x) => a + x.todo, 0)
+      } else {
+        Object.assign(p, { gen: o.gen, seq: o.seq, truncated: o.truncated, fit: o.fancyLeavesFit, todo: 0 })
+        if (this.parts.some((x) => x.gen < o.gen || x.seq < o.seq)) return
+        o.truncated = this.parts.some((x) => x.truncated)
+        o.fancyLeavesFit = this.parts.every((x) => x.fit)
+      }
+    }
+    this.onMesherOut(o)
+  }
+
+  // Entre cuántos workers se reparte la build. Cada uno lleva su copia de los bloques:
+  // con menos memoria o núcleos, menos.
+  private setShare(m: SchematicModel): void {
+    let n = 1
+    if (this.worker && this.isGiant(m)) {
+      const nav = navigator as Navigator & { deviceMemory?: number }
+      n = Math.max(1, Math.min(this.giantFrom === GIGANTE_MOVIL || (nav.deviceMemory ?? 8) < 8 ? 2 : 4, Math.floor((nav.hardwareConcurrency || 2) / 2)))
+    }
+    this.outbox = []
+    try {
+      while (this.extra.length < n - 1) {
+        const w = new Worker(new URL('./meshWorker', import.meta.url))
+        w.addEventListener('message', this.onWorkerMessage(this.extra.length + 1))
+        this.extra.push(w)
+        // El nuevo no tiene los recursos: van otra vez para todos.
+        this.sentAtlas = this.sentDb = this.sentManifest = undefined
+      }
+    } catch { n = this.extra.length + 1 }
+    for (const w of this.extra.splice(n - 1)) w.terminate()
+    this.share = n
+    this.parts = Array.from({ length: n }, () => ({ gen: -1, seq: -1, todo: 0, truncated: false, fit: true }))
+  }
+
+  // Un mensaje por turno: clonar los bloques para todos de golpe se notaba.
+  private flushOutbox = (): void => {
+    const x = this.outbox.shift()
+    if (!x || this.disposed) return
+    x[0].postMessage(x[1])
+    if (this.outbox.length) setTimeout(this.flushOutbox, 0)
+  }
 
   // Al worker, o al mesher del hilo principal si no hay workers.
   private send(m: MesherIn, transfer: Transferable[] = []): void {
     if (this.disposed) return
+    if (this.worker && this.share > 1) {
+      const idle = !this.outbox.length
+      ;[this.worker, ...this.extra].forEach((w, i) => {
+        let x = m
+        if (m.type === 'model') x = { ...m, share: [i, this.share] }
+        else if (m.type === 'build') x = { ...m, opts: { ...m.opts, maxQuads: Math.ceil((m.opts?.maxQuads ?? MAX_QUADS_VIEWER) / this.share) } }
+        this.outbox.push([w, x])
+      })
+      if (idle) this.flushOutbox()
+      return
+    }
     if (this.worker) { this.worker.postMessage(m, transfer); return }
     this.localMesher ??= new ChunkMesher((o) => this.onMesherOut(o), (fn) => { setTimeout(fn, 0) })
     this.localMesher.handle(m)
+  }
+
+  private progress(f: number): void {
+    const p = Math.floor(f * 100)
+    if (p === this.progressPct) return
+    this.progressPct = p
+    this.onProgress?.(p / 100)
   }
 
   private onMesherOut(o: MesherOut): void {
@@ -3336,6 +3621,10 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (this.disposed || o.gen < this.modelGen) return
     if (o.type === 'chunks') {
       this._leavesFast = o.fastLeaves
+      if (o.gen === this.meshGen) {
+        this.todoTotal = Math.max(this.todoTotal, o.todo)
+        this.progress(1 - o.todo / Math.max(1, this.todoTotal))
+      }
       for (const it of o.items) { this.uploadQ.push(it); this.queued.set(it.id, it) }
       this.scheduleRender()
     } else if (o.type === 'cap') {
@@ -3345,6 +3634,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     } else {
       this.doneGen = o.gen
       this.doneSeq = o.seq
+      if (o.gen === this.meshGen) { this.todoTotal = 0; this.progress(1) }
       this.truncated = o.truncated
       this._leavesFast = o.fastLeaves
       this._fancyLeavesFit = o.fancyLeavesFit
@@ -3370,12 +3660,12 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       const g = o.geo[k]
       let m = this.capMeshes[k]
       if (!g) {
-        if (m) { m.geometry.dispose(); this.chunkRoot.remove(m); this.capMeshes[k] = null }
+        if (m) { this.freeGeo(m.geometry); this.chunkRoot.remove(m); this.capMeshes[k] = null }
         continue
       }
       const s = o.slice, y0 = o.layers[0], y1 = o.layers[o.layers.length - 1]
       const geo = this.rawToGeo(g, [s.x[0], y0, s.z[0], s.x[1], y1, s.z[1]])
-      if (m) { m.geometry.dispose(); m.geometry = geo }
+      if (m) this.swapGeo(m, geo)
       else { m = this.makeMesh(geo, k); this.capMeshes[k] = m }
     }
     this.splitCapTrans(o)
@@ -3407,7 +3697,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const n = o.layers.length
     const base = KIND_TRANS * (n + 1), mid = n > 1 ? o.starts[base + 1] : 0, end = o.starts[base + n]
     if (!t || mid === 0) {
-      if (lo) { lo.geometry.dispose(); this.chunkRoot.remove(lo); this.capMeshes[CAP_TRANS_LO] = null }
+      if (lo) { this.freeGeo(lo.geometry); this.chunkRoot.remove(lo); this.capMeshes[CAP_TRANS_LO] = null }
       // Una sola capa con algo: la de arriba si hay corte por arriba.
       if (t) t.renderOrder = n > 1 || o.slice.y[1] < this.model!.height - 1 ? 2 : 0.5
       return
@@ -3422,7 +3712,8 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     gl.boundingBox = g.boundingBox!.clone()
     gl.boundingSphere = g.boundingSphere!.clone()
     // La geometría vieja comparte búferes con la de `t` de antes, ya soltada.
-    if (lo) { lo.geometry.dispose(); lo.geometry = gl }
+    gl.userData = { ...g.userData }
+    if (lo) this.swapGeo(lo, gl)
     else { lo = this.makeMesh(gl, KIND_TRANS); this.capMeshes[CAP_TRANS_LO] = lo }
     lo.renderOrder = 0.5
   }
@@ -3460,21 +3751,23 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       rec = { box: it.box, h: it.box[4] - it.box[1] + 1, meshes: [null, null, null, null], layers: it.layers }
       this.chunks.set(it.id, rec)
     }
-    rec.layers = it.layers
     let bytes = 0
+    rec.layers = it.layers
     for (let k = 0; k < KINDS; k++) {
       const g = it.geo[k]
       let m = rec.meshes[k]
       if (!g) {
-        if (m) { m.geometry.dispose(); this.chunkRoot.remove(m); rec.meshes[k] = null }
+        if (m) { this.dropMesh(m); rec.meshes[k] = null }
         continue
       }
-      bytes += g.pos.byteLength + g.uv.byteLength + g.col.byteLength + g.idx.byteLength + (g.lit?.byteLength ?? 0)
+      bytes += meshBytes(g)
       const geo = this.rawToGeo(g, it.box)
-      if (m) { m.geometry.dispose(); m.geometry = geo }
-      else { m = this.makeMesh(geo, k); rec.meshes[k] = m }
+      if (m) this.swapGeo(m, geo)
+      else { m = this.makeMesh(geo, k, geo.userData.raw ? this.direct : null); rec.meshes[k] = m }
     }
     this.placeChunk(rec)
+    // El primer frame en que se ve, sin frustum culling y aunque quede fuera del corte:
+    // así se sube a la GPU ahora y no a mitad de un giro o de un arrastre.
     for (const m of rec.meshes) {
       if (!m) continue
       m.frustumCulled = false
@@ -3484,11 +3777,52 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     return bytes
   }
 
-  private makeMesh(geo: THREE.BufferGeometry, kind: number): THREE.Mesh {
+  private dropMesh(m: THREE.Mesh): void {
+    this.freeGeo(m.geometry)
+    this.chunkRoot.remove(m)
+    this.direct?.remove(m)
+  }
+
+  // Antes de los trozos de un modelo: si puede ser gigante, los dibuja ChunkDraw.
+  private setDirect(on: boolean): void {
+    if (on === !!this.direct) return
+    this.direct?.dispose()
+    this.offscreen?.dispose()
+    this.offscreen = null
+    this.direct = on ? new ChunkDraw(this.renderer, [0, 1, 2, 3].map((k) => this.kindMat(k)), [false, true, false, false]) : null
+    if (this.direct) {
+      this.scene.add(...this.direct.proxies)
+      this.direct.occ.onStale = () => this.scheduleRender()
+    }
+    for (const m of [this.opaqueMat, this.transMat, this.entityMat, this.scOpaque, this.scTrans, this.scEntity, this.scEmit]) this.syncPull(m)
+    if (on && this.showcase) this.syncScWaves()
+  }
+
+  // El shader que lee los trozos de ChunkDraw, solo mientras haga falta.
+  private syncPull(m: THREE.Material | null): void {
+    if (!m || !!m.userData.pull === !!this.direct) return
+    m.userData.pull = !!this.direct
+    m.needsUpdate = true
+  }
+
+  // Si la build puede ser gigante para este equipo.
+  private isGiant(m: SchematicModel): boolean {
+    if (!this.compact) return false
+    if (!this.giantFrom) {
+      const movil = typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse)').matches
+      const ram = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8
+      this.giantFrom = movil ? GIGANTE_MOVIL : ram < 8 || lightQualityHint(this.renderer) ? GIGANTE_FLOJA : GIGANTE_FUERTE
+    }
+    return m.totalBlocks * QUADS_PER_BLOCK > this.giantFrom
+  }
+
+  private makeMesh(geo: THREE.BufferGeometry, kind: number, direct: ChunkDraw | null = null): THREE.Mesh {
     const m = new THREE.Mesh(geo, this.kindMat(kind))
     m.renderOrder = kind === KIND_TRANS ? 1 : 0
     m.matrixAutoUpdate = false
-    this.chunkRoot.add(m)
+    this.placeGeo(m)
+    if (direct) direct.add(m, kind)
+    else this.chunkRoot.add(m)
     return m
   }
 
@@ -3499,25 +3833,100 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     return this.matFor(kind === KIND_TRANS ? 'trans' : kind === KIND_ENTITY ? 'entity' : 'opaque')
   }
 
+  // El navegador ha perdido el contexto (el driver se reinicia, falta memoria...) y lo
+  // devuelve vacío. three vuelve a subir lo que tenga su copia en JS; las mallas de
+  // bloques no la guardan (ver dropArray), así que se mallan otra vez.
+  private onContextRestored = (): void => {
+    if (this.disposed || !this.model || !this.compact) return
+    const y = this.ghostY
+    this.disposeGhost()
+    this.ghostY = null
+    this.clearChunks()
+    if (this.direct) { this.setDirect(false); this.setDirect(true) }
+    this.rebuild()
+    if (y !== null) this.setGhostLayer(y)
+    this.scheduleRender()
+  }
+
+  // Las posiciones compactas van en pasos de 1/PACK_STEPS desde su origen: las lleva a
+  // su sitio la matriz de la malla.
+  private placeGeo(m: THREE.Mesh): void {
+    const o = m.geometry.userData.origin as [number, number, number] | undefined
+    if (o) m.matrix.makeScale(1 / PACK_STEPS, 1 / PACK_STEPS, 1 / PACK_STEPS).setPosition(o[0], o[1], o[2])
+    else m.matrix.identity()
+    m.matrixWorldNeedsUpdate = true
+  }
+
+  private swapGeo(m: THREE.Mesh, geo: THREE.BufferGeometry): void {
+    this.freeGeo(m.geometry)
+    m.geometry = geo
+    this.placeGeo(m)
+  }
+
+  // Suelta una malla de bloques. Sus índices, si es compacta, son de todas: three
+  // borraría su búfer con ella.
+  private freeGeo(g: THREE.BufferGeometry): void {
+    if (g.userData.raw) this.direct?.free(g.userData.raw as RawGeo)
+    if (g.userData.origin) g.setIndex(null)
+    g.dispose()
+  }
+
+  private quadIndex(quads: number): THREE.BufferAttribute {
+    let n = 1024
+    while (n < quads) n *= 2
+    let a = this.quadIdx.get(n)
+    if (!a) {
+      const i = n * 4 > 65536 ? new Uint32Array(n * 6) : new Uint16Array(n * 6)
+      for (let q = 0, k = 0, v = 0; q < n; q++, v += 4) { i[k++] = v; i[k++] = v + 1; i[k++] = v + 2; i[k++] = v; i[k++] = v + 2; i[k++] = v + 3 }
+      a = new THREE.BufferAttribute(i, 1)
+      this.quadIdx.set(n, a)
+    }
+    return a
+  }
+
   // Sin copiar: los arrays vienen transferidos del worker y no los usa nadie más.
   // Antes se copiaban todos (Float32BufferAttribute hace new Float32Array): un
   // 13-18 % del tirón al subir la malla. La caja va a mano (celdas + 1 de margen
   // por los modelos que asoman): calcularla recorre todos los vértices.
-  private rawToGeo(b: RawBuffers, box: number[]): THREE.BufferGeometry {
+  private rawToGeo(b: MeshBuffers, box: number[]): THREE.BufferGeometry {
     const g = new THREE.BufferGeometry()
-    g.setAttribute('position', new THREE.BufferAttribute(b.pos, 3))
-    g.setAttribute('uv', new THREE.BufferAttribute(b.uv, 2))
-    g.setAttribute('color', new THREE.BufferAttribute(b.col, 3, true))
-    g.setAttribute('palIdx', new THREE.BufferAttribute(b.pal, 1))
+    if ('quadPack' in b) g.userData.raw = this.direct!.upload(b)
+    else if ('packed' in b) {
+      // position lleva 4 valores (el cuarto no se usa): los de 3 de 16 bits, ANGLE los
+      // convierte uno a uno en D3D11.
+      const ib = new THREE.InterleavedBuffer(b.geo, 6)
+      g.setAttribute('position', new THREE.InterleavedBufferAttribute(ib, 4, 0))
+      g.setAttribute('palIdx', new THREE.InterleavedBufferAttribute(ib, 1, 3))
+      g.setAttribute('uv', new THREE.InterleavedBufferAttribute(ib, 2, 4, true))
+      g.setAttribute('color', new THREE.BufferAttribute(b.col, 4, true))
+      g.setIndex(this.quadIndex(b.quads))
+      g.userData.origin = b.origin
+      ib.onUpload(dropArray)
+    } else {
+      g.setAttribute('position', new THREE.BufferAttribute(b.pos, 3))
+      g.setAttribute('uv', new THREE.BufferAttribute(b.uv, 2))
+      g.setAttribute('color', new THREE.BufferAttribute(b.col, b.col.length === b.pos.length ? 3 : 4, true))
+      g.setAttribute('palIdx', new THREE.BufferAttribute(b.pal, 1))
+      g.setIndex(new THREE.BufferAttribute(b.idx, 1))
+    }
     // Luz de la exhibición (solo si la malla se pidió con ella, ver MeshOptions.light).
-    if (b.lit) g.setAttribute('lit', new THREE.BufferAttribute(b.lit, 4, true))
-    g.setIndex(new THREE.BufferAttribute(b.idx, 1))
+    if ('lit' in b && b.lit) g.setAttribute('lit', new THREE.BufferAttribute(b.lit, 4, true))
+    g.userData.quads = 'idx' in b ? b.idx.length / 6 : b.quads
+    g.userData.bytes = meshBytes(b)
+    // Ya en la GPU, la copia de JS sobra (la misma memoria otra vez).
+    if (this.compact) for (const a of Object.values(g.attributes)) if (a instanceof THREE.BufferAttribute) a.onUpload(dropArray)
     const m = this.model!
     const ox = m.width / 2, oy = m.height / 2, oz = m.length / 2
     g.boundingBox = new THREE.Box3(
       new THREE.Vector3(box[0] - ox - 1, box[1] - oy - 1, box[2] - oz - 1),
       new THREE.Vector3(box[3] + 1 - ox + 1, box[4] + 1 - oy + 1, box[5] + 1 - oz + 1),
     )
+    if ('quadPack' in b) { g.userData.world = g.boundingBox; return g }
+    if ('packed' in b) {
+      const o = new THREE.Vector3(...b.origin)
+      g.boundingBox.min.sub(o).multiplyScalar(PACK_STEPS)
+      g.boundingBox.max.sub(o).multiplyScalar(PACK_STEPS)
+    }
     g.boundingSphere = g.boundingBox.getBoundingSphere(new THREE.Sphere())
     return g
   }
@@ -3536,7 +3945,10 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       if (!m) continue
       const st = rec.layers[k * (h + 1) + a], en = rec.layers[k * (h + 1) + z]
       if (!inXZ || z <= a || en <= st) { m.visible = false; continue }
-      m.geometry.setDrawRange(st * 6, (en - st) * 6)
+      // Los de ChunkDraw llevan sus capas por grupos: ahí solo cuenta cuántos quads son.
+      const raw = m.geometry.userData.raw as RawGeo | undefined
+      if (raw) raw.layers = [a, z]
+      m.geometry.setDrawRange(raw ? 0 : st * 6, (en - st) * 6)
       m.visible = true
     }
   }
@@ -3550,17 +3962,19 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   }
 
   private placeAll(): void {
+    // Al quitar capas se ve lo que tapaban, y no vale esperar a que se vuelva a mirar.
+    this.direct?.occ.reset()
     for (const rec of this.chunks.values()) this.placeChunk(rec)
   }
 
   private disposeChunk(rec: ChunkRec): void {
-    for (const m of rec.meshes) if (m) { m.geometry.dispose(); this.chunkRoot.remove(m) }
+    for (const m of rec.meshes) if (m) this.dropMesh(m)
   }
 
   private disposeCap(): void {
     for (let k = 0; k < this.capMeshes.length; k++) {
       const m = this.capMeshes[k]
-      if (m) { m.geometry.dispose(); this.chunkRoot.remove(m); this.capMeshes[k] = null }
+      if (m) { this.freeGeo(m.geometry); this.chunkRoot.remove(m); this.capMeshes[k] = null }
     }
   }
 
@@ -3598,12 +4012,14 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (!this.model || this.disposed) return
     const m = this.model
     if (this.workerModel !== m) {
+      this.setShare(m)
+      this.setDirect(this.isGiant(m))
       // El worker se queda con su copia de los bloques: el corte en Y se malla en
-      // cada frame del arrastre y mandarle 140 MB (L) cada vez no es una opción.
+      // cada frame del arrastre y mandárselos cada vez no es una opción.
       // Sin worker no hace falta copia (mismo hilo, no se modifican).
-      const blocks = this.worker ? m.blocks.slice() : m.blocks
-      this.send({ type: 'model', width: m.width, height: m.height, length: m.length, blocks, palette: m.palette, chunk: [CHUNK_XZ, CHUNK_Y] },
-        this.worker ? [blocks.buffer] : [])
+      // Se copian las secciones (postMessage las clona), no el volumen en plano.
+      const blocks = this.worker ? m.blocks.toData() : m.blocks
+      this.send({ type: 'model', width: m.width, height: m.height, length: m.length, blocks, palette: m.palette, chunk: [CHUNK_XZ, CHUNK_Y] })
       this.workerModel = m
       this.modelGen = this.meshGen + 1
       // Con el modelo nuevo el mesher olvida la capa fantasma: si ya se pidió, otra vez.
@@ -3635,7 +4051,11 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
   // Con la luz por vértice en exhibición, o en la vista normal desde que se hizo de
   // noche con el cielo de Minecraft: si no, la malla es la de siempre.
   private meshOptions(): MeshOptions {
-    return { ao: this.ao, leaves: this.leavesMode, light: this.showcase || this.scPending || this.nightLatch }
+    return {
+      ao: this.ao, leaves: this.leavesMode, light: this.showcase || this.scPending || this.nightLatch,
+      compact: this.compact, maxQuads: !this.compact ? undefined : this.direct && this.giantFrom === GIGANTE_FUERTE ? MAX_QUADS_GIGANTE : MAX_QUADS_VIEWER,
+      quadPack: !!this.direct,
+    }
   }
 
   // ── End portal / gateway animado (campo de estrellas con parallax) ────────────
@@ -3664,12 +4084,15 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     })
     if (!any) return
     const { width: W, height: H, length: L, blocks } = m
-    const n = Math.min(blocks.length, W * H * L)
-    for (let i = 0; i < n; i++) {
-      const k = kind[blocks[i]]
-      if (!k) continue
-      this.portalCells.push({ x: i % W, y: Math.floor(i / (W * L)), z: Math.floor(i / W) % L, gateway: k === 2 })
-    }
+    // Solo se miran las secciones que tienen alguno.
+    blocks.eachWith(kind, (cells, x0, y0, z0) => {
+      for (let i = 0; i < 4096; i++) {
+        const k = kind[cells[i]]
+        if (!k) continue
+        const x = x0 + (i & 15), y = y0 + (i >> 8), z = z0 + ((i >> 4) & 15)
+        if (x < W && y < H && z < L) this.portalCells.push({ x, y, z, gateway: k === 2 })
+      }
+    })
   }
 
   private buildEndPortal(): void {
@@ -4005,13 +4428,13 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       }
     }
 
-    // Armor stands (solo cuerpo, textura wood). Centrado X/Z en (0.5,0.5) y base
-    // en y=0 → se coloca con el centro en el Pos real y los pies en Pos.y.
+    // Armor stands (solo cuerpo, textura wood). Centrado en (0,·,0) y base en y=0
+    // → se coloca con el centro en el Pos real y los pies en Pos.y.
     for (const as of (m.armorStands ?? [])) {
       const cellX = Math.floor(as.x), cellY = Math.floor(as.y), cellZ = Math.floor(as.z)
       if (cellX < sx[0] || cellX > sx[1] || cellY < sy[0] || cellY > sy[1] || cellZ < sz[0] || cellZ > sz[1]) continue
-      const ox = (as.x - cx) - 0.5, oy = as.y - cy, oz = (as.z - cz) - 0.5
-      for (const q of buildArmorStand(as.yaw, this.entityAtlas)) emitEntityQuad(q, ox, oy, oz)
+      const ox = as.x - cx, oy = as.y - cy, oz = as.z - cz
+      for (const q of buildArmorStand(as, this.entityAtlas)) emitEntityQuad(q, ox, oy, oz)
     }
 
     // Barcos (casco con textura de barco/barco-cofre). Centrado en (0,·,0) → se
@@ -4192,8 +4615,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     if (this.onHeading) this.emitHeading()
     if (this.cota) this.updateCota()   // topes y etiquetas de la medida, a la cámara de este frame
     if (this.endPortalMesh && live) this.drawEndPortal(performance.now())   // anima el portal antes de pintar
-    if (this.showcase && this.composer) { this.checkScSpeed(); this.renderShowcase(false) }
-    else this.renderer.render(this.scene, this.activeCam)
+    this.paint()
     // Las recién subidas vuelven a lo normal (frustum culling y las capas del corte).
     if (this.fresh.length) this.settleFresh()
     if (this.endPortalMesh && live) this.scheduleRender()                   // bucle continuo mientras haya portal
@@ -4211,6 +4633,17 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
         this.scIdleTimer = setTimeout(() => { this.scIdleTimer = null; this.scheduleRender() }, SC_IDLE_MS)
       }
     }
+  }
+
+  // Pinta el frame.
+  private paint(): void {
+    if (this.showcase && this.composer) { this.checkScSpeed(); this.renderShowcase(false); return }
+    if (!this.beginHiding()) { this.renderer.render(this.scene, this.activeCam); return }
+    const off = this.offscreen ??= new Offscreen(this.renderer), rt = off.target()
+    this.renderer.setRenderTarget(rt)
+    this.renderer.render(this.scene, this.perspCam)
+    off.show()
+    this.endHiding(rt)
   }
 
   // La versión alta se elige por el nombre de la GPU (lightQualityHint) y alguna
@@ -4266,7 +4699,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const sc = this.sc!
     sc.u.scTime.value = ((performance.now() - this.scT0) / 1000) % 3600
     if (sc.shadowDirty) {
-      if (ya || this.meshIdle || performance.now() - sc.shadowAt > SC_SHADOW_MS) this.renderScShadow()
+      if (ya || this.meshIdle || performance.now() - sc.shadowAt > SC_SHADOW_MS * Math.max(1, this.vertexCount / 2 / SC_SHADOW_TRIS)) this.renderScShadow()
       else this.scheduleRender()   // se vuelve a mirar en el frame siguiente
     }
     if (this.bloomRampAt && this.bloomPass) {
@@ -4275,7 +4708,31 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       if (k < 1) this.scheduleRender(); else this.bloomRampAt = 0
     }
     this.syncShowcaseSamples()
+    // La foto, con todo: lo tapado se sabe con uno o dos frames de retraso.
+    const hide = !ya && this.beginHiding()
     this.composer!.render()
+    if (hide) this.endHiding(this.composer!.readBuffer)
+  }
+
+  // Si el frame que se va a pintar puede dejar de dibujar lo tapado (occlusion.ts). No, si
+  // delante hay algo que escribe profundidad y deja ver a través: la capa fantasma, o el
+  // suelo visto desde debajo.
+  private beginHiding(): boolean {
+    const d = this.direct
+    if (!d || this.activeCam !== this.perspCam || !Occlusion.ok(this.renderer)) return false
+    this.perspCam.updateMatrixWorld()
+    if (this.ghostY !== null || (this.floor?.visible && this.perspCam.position.y < this.floorU.flY.value)) { d.occ.reset(); return false }
+    if (!d.occ.begin(this.perspCam, this.boundingRadius)) return false
+    d.takeSaved()
+    return d.hide = true
+  }
+
+  private endHiding(rt: THREE.WebGLRenderTarget): void {
+    const d = this.direct!
+    d.hide = false
+    // Mirar lo que hay delante solo sale caro en Firefox (leer de la GPU es una espera).
+    if (d.byRuns) d.occ.saved(d.takeSaved())
+    if (rt.depthTexture) d.occ.run(rt.depthTexture, rt.width, rt.height, this.perspCam)
   }
 
   // Mapa de sombras del sol: lo que se ve con el corte (sin lo translúcido ni el
@@ -4290,6 +4747,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       box.min.set(s.x[0] - m.width / 2, y[0] - m.height / 2, s.z[0] - m.length / 2)
       box.max.set(s.x[1] + 1 - m.width / 2, y[1] + 1 - m.height / 2, s.z[1] + 1 - m.length / 2)
       this.forEachMesh((mesh, k) => { if (k !== KIND_TRANS) casters.add(mesh) })
+      this.direct?.proxies.forEach((mesh, k) => { if (k !== KIND_TRANS) casters.add(mesh) })
       for (const g of [this.framesGroup, this.minecartsGroup]) {
         for (const o of g?.children ?? []) if (!(o.userData as { noCast?: boolean }).noCast) casters.add(o)
       }

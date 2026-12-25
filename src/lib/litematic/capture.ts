@@ -53,7 +53,7 @@ export async function generateIsoThumbnails(
 
   // Sin sombra suave: las miniaturas del catálogo no cambian de estilo (decisión
   // de la Fase 2). Los arreglos de geometría (hojas, cristal, agua...) sí entran.
-  const viewer = new SchematicViewer(canvas, { ao: false })
+  const viewer = new SchematicViewer(canvas, { ao: false, capture: true })
   try {
     viewer.setAtlas(atlas)
     viewer.setModelDB(db)

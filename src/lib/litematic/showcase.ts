@@ -22,6 +22,7 @@
 // niebla, luz de bloque y tono, con una sombra simple y sin nada animado.
 
 import * as THREE from 'three'
+import { pullable } from './chunkDraw'
 
 export type ScQuality = 'alta' | 'ligera'
 /** Qué capa pinta un material: lo opaco, lo translúcido (agua, cristal) o lo que da luz. */
@@ -586,6 +587,7 @@ class SunShadow {
           '#include <dithering_fragment>\n\tgl_FragColor = vec4(gl_FragCoord.z, 0.0, 0.0, 1.0);')
       }
       d.customProgramCacheKey = () => 'lv-sc-sombra'
+      pullable(d)
       this.depthMats.set(src, d)
       // Se suelta con su material (los de marcos, vagonetas y mobs se rehacen en
       // cada corte): si no, el mapa se quedaba con los dos para siempre.
@@ -598,6 +600,7 @@ class SunShadow {
       src.addEventListener('dispose', drop)
       dd.userData.drop = drop
     }
+    if (!!d.userData.pull !== !!s.userData.pull) { d.userData.pull = !!s.userData.pull; d.needsUpdate = true }
     const map = s.alphaTest > 0 ? s.map ?? null : null
     if (d.map !== map || d.alphaTest !== (map ? s.alphaTest : 0)) {
       d.map = map; d.alphaTest = map ? s.alphaTest : 0; d.needsUpdate = true
@@ -874,7 +877,8 @@ ${GLSL_WAVES}`)
   sway *= smoothstep(0.08, 0.35, distance(wp, cameraPosition));
   sway = clamp(sway, vec3(-0.0625), vec3(0.0625));
   if (sway.x != sway.x || sway.z != sway.z) sway = vec3(0.0);
-  transformed += sway;
+  // En las unidades de la malla (las compactas van escaladas, ver placeGeo).
+  transformed += sway / length(modelMatrix[0].xyz);
 #endif
 }
 vScPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`)
@@ -915,11 +919,29 @@ ${GLSL_LIGHT}`)
     for (const m of this.mats) m.needsUpdate = true
   }
 
+  get waving(): boolean { return this.waves }
+
   /** Niebla a la medida de lo que se ve: caja en el mundo y radio de la build. */
   setFog(box: THREE.Box3, radius: number): void {
     const r = Math.max(24, radius)
     const h = Math.max(8, box.max.y - box.min.y)
     this.u.scFog.value.set(0.045 / r, box.min.y, 2.2 / h, 0.3)
+  }
+
+  private makeShadow(): SunShadow {
+    let s = this.shadow
+    if (!s) {
+      s = this.shadow = new SunShadow(SHADOW_SIZE[this.quality], this.floatOk, this.quality === 'alta')
+      this.u.scShadowDepth.value = s.target.texture
+      this.u.scShadowCmp.value = s.target.depthTexture
+    }
+    return s
+  }
+
+  /** Compila los shaders de la sombra de `casters` sin tocar el resto (el mapa se rehace al entrar). */
+  warmShadow(renderer: THREE.WebGLRenderer, scene: THREE.Scene, casters: Set<THREE.Object3D>): void {
+    this.shadowDirty = true
+    this.makeShadow().render(renderer, scene, casters)
   }
 
   /**
@@ -930,12 +952,7 @@ ${GLSL_LIGHT}`)
     this.shadowDirty = false
     this.shadowAt = performance.now()
     if (box.isEmpty()) { this.u.scShadowInfo.value.w = 0; return }
-    let s = this.shadow
-    if (!s) {
-      s = this.shadow = new SunShadow(SHADOW_SIZE[this.quality], this.floatOk, this.quality === 'alta')
-      this.u.scShadowDepth.value = s.target.texture
-      this.u.scShadowCmp.value = s.target.depthTexture
-    }
+    const s = this.makeShadow()
     s.fit(box, this.u.scSunDir.value, reach)
     s.render(renderer, scene, casters)
     this.u.scShadowMat.value.copy(s.matrix)

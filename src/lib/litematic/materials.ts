@@ -159,18 +159,21 @@ export function paletteCounts(model: SchematicModel, box?: MaterialBox): Uint32A
   const pc = new Uint32Array(model.palette.length)
   const entero = !box || (box.x[0] <= 0 && box.x[1] >= W - 1 && box.y[0] <= 0 && box.y[1] >= H - 1 && box.z[0] <= 0 && box.z[1] >= L - 1)
   if (entero) {
-    const n = Math.min(blocks.length, W * H * L)
-    for (let i = 0; i < n; i++) pc[blocks[i]]++
+    pc.set(blocks.counts(pc.length))
     return pc
   }
   const x0 = Math.max(0, box!.x[0]), x1 = Math.min(W - 1, box!.x[1])
   const y0 = Math.max(0, box!.y[0]), y1 = Math.min(H - 1, box!.y[1])
   const z0 = Math.max(0, box!.z[0]), z1 = Math.min(L - 1, box!.z[1])
-  for (let y = y0; y <= y1; y++) {
-    for (let z = z0; z <= z1; z++) {
-      const row = (y * L + z) * W
-      for (let x = x0; x <= x1; x++) pc[blocks[row + x]]++
-    }
+  if (x0 > x1 || z0 > z1) return pc
+  // De 16 en 16 capas, las de una fila de secciones.
+  const nx = x1 - x0 + 1, nl = nx * (z1 - z0 + 1)
+  const buf = new Uint16Array(nl * Math.min(16, Math.max(0, y1 - y0 + 1)))
+  for (let ya = y0; ya <= y1;) {
+    const yb = Math.min(y1, ya | 15), n = nl * (yb - ya + 1)
+    blocks.readBox(x0, ya, z0, x1, yb, z1, buf, 0, nx, nl)
+    for (let i = 0; i < n; i++) pc[buf[i]]++
+    ya = yb + 1
   }
   return pc
 }
