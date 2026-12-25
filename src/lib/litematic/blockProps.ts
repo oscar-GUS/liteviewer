@@ -140,6 +140,7 @@ export function describeProps(name: string, props?: Record<string, string>, idio
   if (!props) return []
   const base = baseName(name)
   const en = idioma === 'en'
+  const hielo = base === 'brittle_ice' || base === 'frosted_ice'   // su `age` no es crecer: se agrietan
   const out: PropRow[] = []
   for (const [k, v] of Object.entries(props)) {
     const t = en ? PROPS_EN[k] : PROPS[k]
@@ -149,6 +150,7 @@ export function describeProps(name: string, props?: Record<string, string>, idio
     const hueco = /^slot_(\d+)_occupied$/.exec(k)
     if (hueco && en) out.push({ ...huecoEn(+hueco[1] + 1, v), raw, bool })
     else if (hueco) out.push({ label: `Hueco ${+hueco[1] + 1}`, value: v === 'true' ? 'ocupado' : v === 'false' ? 'vacío' : v, raw, bool })
+    else if (hielo && k === 'age') out.push({ label: en ? 'Cracks' : 'Grietas', value: v, raw, bool })
     else if (t) out.push({ label: t[0], value: t[1](v, base), raw, bool })
     else out.push({ label: k.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()), value: en ? YES_NO(v) : SI_NO(v), raw, bool })
   }

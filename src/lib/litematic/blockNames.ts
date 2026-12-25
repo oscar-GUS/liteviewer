@@ -18,7 +18,7 @@ const DYE_MATERIAL_ES: Array<[string, string]> = [
   ['glazed_terracotta', 'Terracota vidriada'], ['terracotta', 'Terracota'],
   ['stained_glass_pane', 'Panel de vidrio tintado'], ['stained_glass', 'Vidrio tintado'],
   ['shulker_box', 'Caja shulker'], ['wool', 'Lana'], ['carpet', 'Alfombra'],
-  ['bed', 'Cama'], ['banner', 'Estandarte'], ['candle', 'Vela'],
+  ['bed', 'Cama'], ['cushion', 'Cojín'], ['banner', 'Estandarte'], ['candle', 'Vela'],
 ]
 
 const WOOD_ES: Record<string, string> = {
@@ -180,6 +180,12 @@ const EXACT_ES: Record<string, string> = {
   cinnabar_bricks: 'Ladrillos de cinabrio', chiseled_cinnabar: 'Cinabrio cincelado',
   sulfur: 'Azufre', potent_sulfur: 'Azufre potente', polished_sulfur: 'Azufre pulido',
   sulfur_bricks: 'Ladrillos de azufre', chiseled_sulfur: 'Azufre cincelado',
+  // Cuevas heladas (26.4). Losas, escaleras y muros salen de estos.
+  polished_calcite: 'Calcita pulida', polished_calcite_bricks: 'Ladrillos de calcita pulida',
+  calcite_pillar: 'Pilar de calcita', snow_bricks: 'Ladrillos de nieve',
+  packed_ice_bricks: 'Ladrillos de hielo compacto', chiseled_packed_ice: 'Hielo compacto cincelado',
+  chiseled_soulshale: 'Roca de almas cincelada', brittle_ice: 'Hielo quebradizo',
+  ice_crystal: 'Cristal de hielo', icicle: 'Carámbano', ice_ball: 'Bola de hielo',
   // Lo que más salía en inglés en la lista de materiales (§5 del informe del visor).
   chain: 'Cadena', iron_chain: 'Cadena de hierro', iron_bars: 'Barrotes de hierro', ladder: 'Escalera de mano',
   flower_pot: 'Maceta', end_rod: 'Vara del End', glow_lichen: 'Liquen luminoso',

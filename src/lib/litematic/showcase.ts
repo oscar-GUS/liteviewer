@@ -26,7 +26,8 @@ import { pullable } from './chunkDraw'
 
 export type ScQuality = 'alta' | 'ligera'
 /** Qué capa pinta un material: lo opaco, lo translúcido (agua, cristal) o lo que da luz. */
-export type ScRole = 'solid' | 'trans' | 'emit'
+// 'tinta': el texto de los carteles con tinta brillante (se ve igual haga la luz que haga).
+export type ScRole = 'solid' | 'trans' | 'emit' | 'tinta'
 
 // Sol del atardecer: azimut (desde +X hacia +Z) y altura. Con la cámara de serie
 // (desde +X+Z) entra por la derecha y algo de frente: ilumina las caras que miran a
@@ -143,6 +144,7 @@ const SHADOW_SIZE: Record<ScQuality, number> = { alta: 4096, ligera: 2048 }
 const GLSL_COMMON = /* glsl */`
 uniform vec3 scSunDir;
 uniform vec3 scSunCol;
+uniform float scTinta;
 uniform float scTime;
 uniform vec4 scFog;
 // La hora del día (ver Showcase.setTime): el sol del cielo (scSunDir es la luz que da
@@ -377,7 +379,9 @@ vec3 scShade(inout vec4 dc) {
   tAnim = 0.0;
 #endif
 
-#if defined(SC_EMIT)
+#if defined(SC_TINTA)
+  return scAerial(alb * scTinta, vScPos);
+#elif defined(SC_EMIT)
   float ndl = max(dot(n, L), 0.0);
   float sh = scShadow(vScPos, n, ndl) * step(1e-4, ndl);
   vec3 lit = scSunCol * ndl * sh + scAmbient(n) * skyF + blkL + 0.03;
@@ -681,6 +685,8 @@ export class Showcase {
     scSunDir: { value: new THREE.Vector3() },
     scSunCol: { value: new THREE.Vector3(1.0, 0.58, 0.28).multiplyScalar(5.2) },
     scBlockCol: { value: new THREE.Vector3(1.0, 0.56, 0.24) },
+    // Luz del texto que brilla: descuenta la exposición de la hora, para que no cambie.
+    scTinta: { value: 1.7 },
     scSkySun: { value: new THREE.Vector3() },
     scHzSun: { value: new THREE.Vector3() },
     scHzAway: { value: new THREE.Vector3() },
@@ -809,6 +815,7 @@ void main() {
     u.scBlockCol.value.set(1.0, 0.56, 0.24).multiplyScalar(p.block)
     u.scNight.value.set(p.stars, p.moon)
     u.scSueloFill.value = p.fill
+    u.scTinta.value = 1.7 / p.exposure
     this.exposure = p.exposure
     this.bloom = p.bloom
     this.shadowDirty = true
@@ -842,7 +849,7 @@ void main() {
   private patch(sh: THREE.WebGLProgramParametersWithUniforms, role: ScRole): void {
     Object.assign(sh.uniforms, this.u)
     const defs = [
-      role === 'trans' ? '#define SC_TRANS' : role === 'emit' ? '#define SC_EMIT' : '',
+      role === 'trans' ? '#define SC_TRANS' : role === 'emit' ? '#define SC_EMIT' : role === 'tinta' ? '#define SC_TINTA' : '',
       this.quality === 'alta' ? '#define SC_PCSS' : '#define SC_STATIC',
       this.waves ? '#define SC_WAVES' : '',
     ].join('\n')

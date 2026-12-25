@@ -11,7 +11,8 @@
 import { NbtCompound, NbtValue } from './nbt'
 import { NbtStream } from './nbtStream'
 import { BlockGrid, GridBuilder } from './blockGrid'
-import { BlockState, SchematicModel, ContainerInfo, SignText, ItemFrame, Minecart, ArmorStand, cellIndex, isAir, readContainerItems, readSignText, readItemFrameMeta, readMinecartMeta, readArmorStandMeta, readMovingPiston, readSkullTexture, expandSkullPalette, Boat, readBoatMeta, Mob, readMobMeta } from './types'
+import { BlockState, SchematicModel, ContainerInfo, SignText, ItemFrame, Minecart, ArmorStand, cellIndex, isAir, readContainerItems, readSignText, readItemFrameMeta, readMinecartMeta, readArmorStandMeta, readMovingPiston, readSkullTexture, expandSkullPalette, Mob } from './types'
+import { readMobMeta } from './mobs'
 import { normalizeLegacyBlockState } from './legacyBlocks'
 
 interface TileInfo {
@@ -21,7 +22,7 @@ interface TileInfo {
 interface EntityInfo {
   fx: number; fy: number; fz: number
   frame: ReturnType<typeof readItemFrameMeta>; cart: ReturnType<typeof readMinecartMeta>
-  stand: ReturnType<typeof readArmorStandMeta>; boat: ReturnType<typeof readBoatMeta>; mob: ReturnType<typeof readMobMeta>
+  stand: ReturnType<typeof readArmorStandMeta>; mob: ReturnType<typeof readMobMeta>
 }
 // Paleta y datos según dónde estuvieran: dentro de "Blocks" (v3) o en la raíz (v2).
 interface Source { palette?: NbtCompound; grid?: BlockGrid; tiles?: TileInfo[]; entities?: EntityInfo[] }
@@ -173,7 +174,6 @@ export class SchemReader {
     const itemFrames: ItemFrame[] = []
     const minecarts: Minecart[] = []
     const armorStands: ArmorStand[] = []
-    const boats: Boat[] = []
     const mobs: Mob[] = []
     for (const e of this.v3.entities ?? this.v2.entities ?? []) {
       const { fx, fy, fz } = e
@@ -183,14 +183,13 @@ export class SchemReader {
       if (e.frame) itemFrames.push({ x, y, z, ...e.frame })
       else if (e.cart) minecarts.push({ x: fx, y: fy, z: fz, ...e.cart })
       else if (e.stand) armorStands.push({ x: fx, y: fy, z: fz, ...e.stand })
-      else if (e.boat) boats.push({ x: fx, y: fy, z: fz, ...e.boat })
       else if (e.mob) mobs.push({ x: fx, y: fy, z: fz, ...e.mob })
     }
 
     // Cabezas de jugador con skin propio → entradas de paleta sintéticas.
     const skins = expandSkullPalette(skullTex, blocks, palette)
 
-    return { name: this.name, author: this.author, width, height, length, palette, blocks, totalBlocks, source: 'schem', containers, signs, itemFrames, minecarts, armorStands, boats, mobs, skins }
+    return { name: this.name, author: this.author, width, height, length, palette, blocks, totalBlocks, source: 'schem', containers, signs, itemFrames, minecarts, armorStands, mobs, skins }
   }
 }
 
@@ -212,20 +211,21 @@ function tileInfo(raw: NbtValue): TileInfo | null {
 }
 
 function entityInfo(raw: NbtValue): EntityInfo | null {
-  const e = plain(raw)
-  if (!e) return null
+  const crudo = plain(raw)
+  if (!crudo) return null
+  // En la v3 el NBT de la entidad (giro, variante, color…) cuelga de `Data`.
+  const e = { ...plain(crudo.Data), ...crudo } as NbtCompound
   const frame = readItemFrameMeta(e)
   const cart   = frame ? null : readMinecartMeta(e)
   const stand  = frame || cart ? null : readArmorStandMeta(e)
-  const boat   = frame || cart || stand ? null : readBoatMeta(e)
-  const mob    = frame || cart || stand || boat ? null : readMobMeta(e)
-  if (!frame && !cart && !stand && !boat && !mob) return null
+  const mob    = frame || cart || stand ? null : readMobMeta(e)
+  if (!frame && !cart && !stand && !mob) return null
   const p = e.Pos as unknown
   let fx: number, fy: number, fz: number
   if (Array.isArray(p) && p.length >= 3) { fx = Number(p[0]); fy = Number(p[1]); fz = Number(p[2]) }
   else if (ArrayBuffer.isView(p) && (p as Float64Array).length >= 3) { const a = p as Float64Array; fx = a[0]; fy = a[1]; fz = a[2] }
   else return null
-  return { fx, fy, fz, frame, cart, stand, boat, mob }
+  return { fx, fy, fz, frame, cart, stand, mob }
 }
 
 // Varints (7 bits por byte, el de menos peso primero) directos a secciones.

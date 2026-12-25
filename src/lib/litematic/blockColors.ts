@@ -37,6 +37,7 @@ const WOOD: Record<string, RGB> = {
   oak: [162, 130, 78], spruce: [114, 84, 48], birch: [196, 179, 123], jungle: [160, 115, 80],
   acacia: [168, 90, 50], dark_oak: [66, 43, 20], pale_oak: [228, 218, 216], mangrove: [117, 54, 48],
   cherry: [226, 167, 168], bamboo: [193, 171, 76], crimson: [124, 55, 84], warped: [43, 104, 99],
+  poplar: [150, 137, 127],
 }
 const WOOD_KEYS = Object.keys(WOOD)
 
@@ -102,6 +103,16 @@ const EXACT: Record<string, RGB> = {
   // Nieve / hielo
   snow: [243, 250, 250], snow_block: [243, 250, 250], powder_snow: [240, 246, 248],
   ice: [145, 183, 246], packed_ice: [141, 180, 246], blue_ice: [116, 168, 252], frosted_ice: [140, 178, 240],
+  brittle_ice: [146, 183, 253], ice_crystal: [165, 196, 252], icicle: [182, 205, 251],
+  packed_ice_bricks: [133, 166, 237], chiseled_packed_ice: [137, 168, 238], snow_bricks: [238, 249, 249],
+  // Calcita trabajada y roca de almas (26.4)
+  polished_calcite: [217, 218, 217], polished_calcite_bricks: [212, 213, 213], calcite_pillar: [217, 218, 216],
+  chiseled_soulshale: [33, 78, 79],
+  // Bosque moteado (26.3). Las hojas empiezan por un color y no son de tinte.
+  orange_poplar_leaves: [188, 86, 24], red_poplar_leaves: [154, 44, 39], yellow_poplar_leaves: [215, 134, 40],
+  poplar_log: [79, 61, 43], poplar_wood: [79, 61, 43], poplar_sapling: [143, 79, 38],
+  stripped_poplar_log: [165, 153, 140], stripped_poplar_wood: [165, 153, 140],
+  red_shrub: [122, 35, 22], shelf_mushroom: [180, 120, 71], straw_bed: [155, 129, 26],
   // Líquidos
   water: [60, 110, 220], lava: [222, 110, 30],
   // Nether
@@ -133,7 +144,7 @@ const EXACT: Record<string, RGB> = {
 
 // ── Bloques translúcidos (afectan al culling de caras) ─────────────────────────
 const TRANSPARENT = new Set([
-  'slime_block', 'honey_block', 'ice', 'packed_ice', 'blue_ice', 'frosted_ice',
+  'slime_block', 'honey_block', 'ice', 'packed_ice', 'blue_ice', 'frosted_ice', 'brittle_ice',
   'water', 'bubble_column', 'nether_portal', 'cobweb', 'spawner',
 ])
 
@@ -196,6 +207,13 @@ function resolveRGB(base: string): RGB {
     if (woodBase === w || woodBase.startsWith(w + '_')) {
       return woodColor(w, woodBase.slice(w.length + 1))
     }
+  }
+
+  // Losas, escaleras y muros: el color de su material (…_brick_slab → …_bricks)
+  const forma = /^(.+)_(?:slab|stairs|wall)$/.exec(base)
+  if (forma) {
+    const mat = EXACT[/(?:brick|tile)$/.test(forma[1]) ? `${forma[1]}s` : forma[1]]
+    if (mat) return mat
   }
 
   // 5) Respaldo determinista por hash

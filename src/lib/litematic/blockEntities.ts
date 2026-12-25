@@ -11,7 +11,7 @@
 // los normaliza al rect del atlas — así soporta texturas de cualquier tamaño.
 
 import * as THREE from 'three'
-import { ArmorStand, BlockState, StandPose } from './types'
+import type { ArmorStand, BlockState, StandPose } from './types'
 import { baseName } from './blockColors'
 
 // ── Tipos compartidos con buildMesh ───────────────────────────────────────────
@@ -68,7 +68,7 @@ function faceCorners(dir: string, f: number[], t: number[]): number[] {
   }
 }
 
-function shadeFor(nx: number, ny: number, nz: number): number {
+export function shadeFor(nx: number, ny: number, nz: number): number {
   const ax = Math.abs(nx), ay = Math.abs(ny), az = Math.abs(nz)
   if (ay >= ax && ay >= az) return ny >= 0 ? 1.0 : 0.5
   if (az >= ax) return nz >= 0 ? 0.8 : 0.7
@@ -364,28 +364,25 @@ function buildSkull(bs: BlockState, atlas: EntityAtlas): LocalQuad[] | null {
 
 // ── Minecarts ────────────────────────────────────────────────────────────────
 // La vaina del minecart es una entidad libre (no una celda del palette): se
-// construye aparte y el viewer la coloca en la celda de la entidad. Textura
-// entity/minecart/minecart (64×32): unwrap clásico — laterales en (0,0) caja
-// 16×8×2, suelo en (0,10) caja 20×16×2. Solo usamos la cara ancha de cada uno.
+// construye aparte y el viewer la coloca en el Pos de la entidad. Textura
+// entity/minecart/minecart (64×32). Es el MinecartModel de vanilla, en el espacio de los
+// mobs (ver STAND_BONES): el suelo, de 20×16, y cuatro paredes iguales de 16×8 que encajan
+// sin pisarse.
 const MINECART_KEY = 'minecart/minecart'
-const MC_SIDE:  [number, number, number, number]  = [2, 2, 18, 10]   // cara lateral (16×8 px)
-const MC_FLOOR: [number, number, number, number]  = [2, 12, 22, 28]  // suelo (20×16 px)
+const MINECART_BOXES: MobBox[] = (() => {
+  const T = (x: number, y: number, z: number) => new THREE.Matrix4().makeTranslation(x, y, z)
+  const pared = (x: number, z: number, giro: number): MobBox => ({
+    uv: [0, 0], at: [-8, 1, -1], size: [16, 8, 2], m: T(8 + x, 2, 8 + z).multiply(new THREE.Matrix4().makeRotationY(giro)).toArray(),
+  })
+  return [
+    { uv: [0, 10], at: [-10, -8, -1], size: [20, 16, 2], m: T(8, 2, 8).multiply(new THREE.Matrix4().makeRotationX(Math.PI / 2)).toArray() },
+    pared(-9, 0, Math.PI / 2), pared(9, 0, -Math.PI / 2), pared(0, 7, Math.PI), pared(0, -7, 0),
+  ]
+})()
 
-/** Quads de la vaina del minecart (espacio de celda 0-1), girada `yaw` grados en Y. */
+/** Quads de la vaina del minecart, centrada en (0,·,0) y con el Pos de la entidad en y=0. */
 export function buildMinecart(yaw: number, atlas: EntityAtlas): LocalQuad[] {
-  if (!atlas.has(MINECART_KEY)) return []
-  const M = yaw ? centeredRot(new THREE.Vector3(0, 1, 0), -yaw) : new THREE.Matrix4()
-  const out: LocalQuad[] = []
-  const side = (): EntityFace => ({ uv: MC_SIDE })
-  const floor = (): EntityFace => ({ uv: MC_FLOOR })
-  // Suelo (placa fina) — cara superior e inferior con la textura de suelo.
-  emitBox(out, MINECART_KEY, atlas, [0, 3, 0], [16, 5, 16], { up: floor(), down: floor() }, M)
-  // 4 paredes (8 px de alto) con la textura lateral en las caras vistas.
-  emitBox(out, MINECART_KEY, atlas, [0, 3, 0],  [16, 11, 2],  { north: side(), south: side(), up: side() }, M)
-  emitBox(out, MINECART_KEY, atlas, [0, 3, 14], [16, 11, 16], { north: side(), south: side(), up: side() }, M)
-  emitBox(out, MINECART_KEY, atlas, [0, 3, 2],  [2, 11, 14],  { west: side(),  east: side(),  up: side() }, M)
-  emitBox(out, MINECART_KEY, atlas, [14, 3, 2], [16, 11, 14], { west: side(),  east: side(),  up: side() }, M)
-  return out
+  return buildMob({ tex: [64, 32], boxes: MINECART_BOXES }, [MINECART_KEY], yaw, atlas)
 }
 
 // ── Armor stand ──────────────────────────────────────────────────────────────
@@ -433,52 +430,10 @@ export function buildArmorStand(st: Omit<ArmorStand, 'x' | 'y' | 'z'>, atlas: En
   return out
 }
 
-// ── Barcos ────────────────────────────────────────────────────────────────────
-// Modelo vanilla BoatModel (textura 128×64: fondo, 4 paredes, 2 remos). Cada parte
-// se define en el espacio del modelo de Minecraft (píxeles, Y hacia abajo) con su
-// addBox + pose + rotación, y se lleva al espacio del visor (Y arriba) con GP:
-// (x,y,z) → (-z,-y,-x). El barco queda centrado en (0,·,0); el viewer lo coloca en
-// el Pos real y aplica el giro. texOffs/tamaños verificados contra la textura.
-interface BoatPart { tu: number; tv: number; box: [number, number, number, number, number, number]; pose: [number, number, number]; rot: [number, number, number] }
-
-const BOAT_PARTS: BoatPart[] = [
-  { tu: 0,  tv: 0,  box: [-14, -9, -3, 28, 16, 3], pose: [0, 3, 1],   rot: [Math.PI / 2, 0, 0] },              // fondo
-  { tu: 0,  tv: 19, box: [-13, -7, -1, 18, 6, 2],  pose: [-15, 4, 4], rot: [0, Math.PI * 1.5, 0] },           // popa
-  { tu: 0,  tv: 27, box: [-8, -7, -1, 16, 6, 2],   pose: [15, 4, 0],  rot: [0, Math.PI / 2, 0] },             // proa
-  { tu: 0,  tv: 35, box: [-14, -7, -1, 28, 6, 2],  pose: [0, 4, 9],   rot: [0, Math.PI, 0] },                 // costado dcho
-  { tu: 0,  tv: 43, box: [-14, -7, -1, 28, 6, 2],  pose: [0, 4, -9],  rot: [0, 0, 0] },                       // costado izq
-  { tu: 62, tv: 0,  box: [-1, 0, -5, 2, 2, 18],    pose: [3, -3, 9],  rot: [0, 0, 0] },                       // remo dcho (tumbado al ras)
-  { tu: 62, tv: 20, box: [-1, 0, -5, 2, 2, 18],    pose: [3, -3, -9], rot: [0, Math.PI, 0] },                 // remo izq
-]
-
-// Mapea el espacio del modelo de MC (Y abajo) al del visor (Y arriba): (x,y,z)→(-z,-y,-x).
-const BOAT_GP = new THREE.Matrix4().set(
-  0, 0, -1, 0,
-  0, -1, 0, 0,
-  -1, 0, 0, 0,
-  0, 0, 0, 1,
-)
-
-/** Quads del casco de un barco (centrado en 0, Y arriba). `chest` usa la textura con cofre. */
-export function buildBoat(variant: string, chest: boolean, yaw: number, atlas: EntityAtlas): LocalQuad[] {
-  const key = chest ? `chest_boat/${variant}` : `boat/${variant}`
-  if (!atlas.has(key)) return []
-  const out: LocalQuad[] = []
-  const yawM = new THREE.Matrix4().makeRotationY((-yaw * Math.PI) / 180)
-  const base = new THREE.Matrix4().multiplyMatrices(yawM, BOAT_GP)
-  for (const p of BOAT_PARTS) {
-    const [ox, oy, oz, w, h, d] = p.box
-    const P = new THREE.Matrix4().makeTranslation(p.pose[0], p.pose[1], p.pose[2])
-    if (p.rot[2]) P.multiply(new THREE.Matrix4().makeRotationZ(p.rot[2]))
-    if (p.rot[1]) P.multiply(new THREE.Matrix4().makeRotationY(p.rot[1]))
-    if (p.rot[0]) P.multiply(new THREE.Matrix4().makeRotationX(p.rot[0]))
-    const M = new THREE.Matrix4().multiplyMatrices(base, P)
-    emitBox(out, key, atlas, [ox, oy, oz], [ox + w, oy + h, oz + d], boxFaces(p.tu, p.tv, w, h, d, 0), M)
-  }
-  return out
-}
-
 // ── Mobs ──────────────────────────────────────────────────────────────────────
+//
+// Solo para los minijuegos de MineClicker (y buildMob, también para el soporte de
+// armadura). Los mobs del visor salen del propio juego: ver mobMesh.ts.
 //
 // Los modelos NO se escriben aquí: se generan con tools/build-mob-models.mjs a
 // partir de la geometría oficial de Mojang y se leen de public/mob-models.json.
@@ -527,6 +482,7 @@ export function buildMob(
   texs: string[],
   yaw: number,
   atlas: EntityAtlas,
+  escalaMob = 1,
 ): LocalQuad[] {
   // El atlas de mobs es suyo, así que las claves van sin prefijo.
   if (!modelo || !texs.length || !atlas.has(texs[0])) return []
@@ -538,8 +494,8 @@ export function buildMob(
     .makeRotationY((-yaw * Math.PI) / 180)
   // El escalado va después de centrar y antes de girar, así los pies siguen en
   // y=0 y el mob crece desde su eje.
-  if (modelo.escala && modelo.escala !== 1) {
-    const k = modelo.escala
+  const k = (modelo.escala ?? 1) * escalaMob
+  if (k !== 1) {
     base.multiply(new THREE.Matrix4().makeScale(k, k, k))
   }
   base.multiply(new THREE.Matrix4().makeTranslation(-8, modelo.offsetY ?? 0, -8))

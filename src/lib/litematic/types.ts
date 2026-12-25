@@ -4,6 +4,7 @@
 
 import type { NbtCompound, NbtValue } from './nbt'
 import type { BlockGrid } from './blockGrid'
+import { plainLines, readSignSides, type SignSide } from './signText'
 
 /** Un ítem dentro de un contenedor. */
 export interface ContainerItem {
@@ -27,54 +28,17 @@ export interface ContainerInfo {
 }
 
 /** Texto de un cartel: líneas de la cara frontal y trasera. */
-export interface SignText { front: string[]; back: string[] }
-
-function componentToText(j: unknown): string {
-  if (typeof j === 'string') return j
-  if (typeof j === 'number' || typeof j === 'boolean') return String(j)
-  if (Array.isArray(j)) return j.map(componentToText).join('')
-  if (j && typeof j === 'object') {
-    const o = j as Record<string, unknown>
-    let out = typeof o.text === 'string' ? o.text : ''
-    if (Array.isArray(o.extra)) out += (o.extra as unknown[]).map(componentToText).join('')
-    return out
-  }
-  return ''
-}
-
-// Una línea de cartel viene como componente JSON ('{"text":"x"}'), string JSON o texto plano.
-function plainComponent(s: string): string {
-  const t = s.trim()
-  if (!t || t === '""') return ''
-  if (t[0] === '{' || t[0] === '[' || t[0] === '"') {
-    try { return componentToText(JSON.parse(t)) } catch { /* texto plano */ }
-  }
-  return t
-}
-
-function readSignSide(side: NbtValue | undefined): string[] {
-  if (!side || typeof side !== 'object' || Array.isArray(side) || ArrayBuffer.isView(side)) return []
-  const msgs = (side as NbtCompound).messages
-  if (!Array.isArray(msgs)) return []
-  return (msgs as NbtValue[]).map((m) => (typeof m === 'string' ? plainComponent(m) : ''))
-}
-
-function trimTail(arr: string[]): string[] {
-  while (arr.length && arr[arr.length - 1] === '') arr.pop()
-  return arr
+export interface SignText {
+  /** El texto a secas, línea a línea (panel del bloque). */ front: string[]; back: string[]
+  /** Con estilos, tinte y brillo, para pintarlo (ver signText.ts). */
+  sides: { front: SignSide | null; back: SignSide | null }
 }
 
 /** Lee el texto de un cartel (1.20+ front_text/back_text o legado Text1..4), o null. */
 export function readSignText(te: NbtCompound): SignText | null {
-  let front = readSignSide(te.front_text)
-  const back = trimTail(readSignSide(te.back_text))
-  if (front.length === 0) {
-    const legacy = [te.Text1, te.Text2, te.Text3, te.Text4].map((t) => (typeof t === 'string' ? plainComponent(t) : ''))
-    if (legacy.some((l) => l !== '')) front = legacy
-  }
-  front = trimTail(front)
-  if (front.length === 0 && back.length === 0) return null
-  return { front, back }
+  const sides = readSignSides(te)
+  if (!sides.front && !sides.back) return null
+  return { front: plainLines(sides.front), back: plainLines(sides.back), sides }
 }
 
 function readDisabledSlots(v: NbtValue | undefined): number[] {
@@ -242,8 +206,6 @@ export interface SchematicModel {
   minecarts?: Minecart[]
   /** Armor stands (entidades libres): posición y giro. */
   armorStands?: ArmorStand[]
-  /** Barcos (entidades libres): posición, madera, cofre y giro. */
-  boats?: Boat[]
   mobs?: Mob[]
   /**
    * Cabezas de jugador con skin propio: key del atlas de entidad -> hash de la
@@ -320,85 +282,58 @@ export function readMinecartMeta(e: NbtCompound): { content: string | null; yaw:
   return { content: MINECART_CONTENT[id], yaw: Number.isFinite(yaw) ? yaw : 0 }
 }
 
-// Maderas con textura de barco disponibles en el atlas (el bambú es balsa, otro modelo).
-const BOAT_WOODS = new Set(['oak','spruce','birch','jungle','acacia','dark_oak','mangrove','cherry','pale_oak'])
-
-/** Barco (entidad libre): posición, madera, si lleva cofre y giro en Y (grados). */
-export interface Boat {
-  x: number; y: number; z: number
-  variant: string
-  chest: boolean
-  yaw: number
-}
-
-/** Lee un barco de una entidad NBT (madera + cofre + giro); null si no lo es. */
-export function readBoatMeta(e: NbtCompound): { variant: string; chest: boolean; yaw: number } | null {
-  const id = String((e.id ?? (e as Record<string, unknown>).Id ?? '')).replace('minecraft:', '')
-  let variant: string | null = null
-  let chest = false
-  if (id === 'boat' || id === 'chest_boat') {
-    // Formato antiguo: id genérico + Type = madera.
-    chest = id === 'chest_boat'
-    variant = typeof e.Type === 'string' ? e.Type.replace('minecraft:', '') : 'oak'
-  } else {
-    // Formato moderno: id por madera (oak_boat / oak_chest_boat).
-    const mChest = id.match(/^(.+)_chest_boat$/)
-    const mBoat = id.match(/^(.+)_boat$/)
-    if (mChest) { variant = mChest[1]; chest = true }
-    else if (mBoat) variant = mBoat[1]
-  }
-  if (!variant || !BOAT_WOODS.has(variant)) return null   // balsas de bambú fuera por ahora
-  const rot = e.Rotation as unknown
-  let yaw = 0
-  if (Array.isArray(rot) && rot.length >= 1) yaw = Number(rot[0])
-  else if (ArrayBuffer.isView(rot) && (rot as Float32Array).length >= 1) yaw = (rot as Float32Array)[0]
-  return { variant, chest, yaw: Number.isFinite(yaw) ? yaw : 0 }
-}
-
 // ── Mobs ──────────────────────────────────────────────────────────────────────
 
 /**
+ * SOLO para los minijuegos de MineClicker, que animan estos modelos con sus
+ * propias poses. El visor usa los del juego (mobs.ts y public/mobs.json).
+ *
  * Qué modelo y qué textura usa cada mob. Varios comparten esqueleto, así que el
  * registro separa las dos cosas: los modelos los genera
  * tools/build-mob-models.mjs y las texturas tools/build-mob-atlas.mjs — los
  * nombres de aquí tienen que existir en los dos.
  *
  * `tex2` es una segunda capa de textura sobre el mismo modelo (la lana).
+ * `escala` es el factor con el que vanilla dibuja ese mob en concreto, cuando
+ * comparte modelo con otro de distinto tamaño o el modelo no va a tamaño real.
  */
-export const MOB_TEX: Record<string, { model: string; tex: string; tex2?: string }> = {
+export const MOB_TEX: Record<string, { model: string; tex: string; tex2?: string; escala?: number }> = {
   // ── Humanoides ──────────────────────────────────────────────────────────────
   zombie:           { model: 'biped',    tex: 'zombie' },
-  husk:             { model: 'biped',    tex: 'husk' },
-  drowned:          { model: 'biped',    tex: 'drowned' },
+  husk:             { model: 'biped',    tex: 'husk', escala: 1.0625 },
+  drowned:          { model: 'drowned',  tex: 'drowned', tex2: 'drowned_ropa' },
+  frostbite:        { model: 'drowned',  tex: 'frostbite', tex2: 'frostbite_ropa' },
   // El aldeano zombi NO es un zombi con otra piel: en vanilla usa el modelo del
-  // aldeano (con nariz y túnica), y su textura está hecha para ese despliegue.
-  zombie_villager:  { model: 'villager', tex: 'zombie_villager' },
+  // aldeano (con nariz y túnica) pero con los brazos sueltos, y su textura está
+  // hecha para ese despliegue.
+  zombie_villager:  { model: 'zombie_villager', tex: 'zombie_villager' },
   skeleton:         { model: 'skeleton', tex: 'skeleton' },
-  stray:            { model: 'skeleton', tex: 'stray' },
-  wither_skeleton:  { model: 'skeleton', tex: 'wither_skeleton' },
-  bogged:           { model: 'skeleton', tex: 'bogged' },
+  stray:            { model: 'stray',    tex: 'stray', tex2: 'stray_ropa' },
+  wither_skeleton:  { model: 'skeleton', tex: 'wither_skeleton', escala: 1.2 },
+  bogged:           { model: 'bogged',   tex: 'bogged', tex2: 'bogged_ropa' },
   piglin:           { model: 'piglin',   tex: 'piglin' },
   piglin_brute:     { model: 'piglin',   tex: 'piglin_brute' },
   zombified_piglin: { model: 'piglin',   tex: 'zombified_piglin' },
-  pillager:         { model: 'illager',  tex: 'pillager' },
-  vindicator:       { model: 'illager',  tex: 'vindicator' },
-  evoker:           { model: 'illager',  tex: 'evoker' },
-  illusioner:       { model: 'illager',  tex: 'illusioner' },
-  villager:         { model: 'villager', tex: 'villager' },
-  wandering_trader: { model: 'villager', tex: 'wandering_trader' },
-  witch:            { model: 'witch',    tex: 'witch' },
+  pillager:         { model: 'pillager', tex: 'pillager', escala: 0.9375 },
+  vindicator:       { model: 'illager',  tex: 'vindicator', escala: 0.9375 },
+  evoker:           { model: 'illager',  tex: 'evoker', escala: 0.9375 },
+  illusioner:       { model: 'illusioner', tex: 'illusioner', escala: 0.9375 },
+  villager:         { model: 'villager', tex: 'villager', escala: 0.9375 },
+  wandering_trader: { model: 'wandering_trader', tex: 'wandering_trader', escala: 0.9375 },
+  witch:            { model: 'witch',    tex: 'witch', escala: 0.9375 },
 
   // ── Hostiles ────────────────────────────────────────────────────────────────
   creeper:          { model: 'creeper',        tex: 'creeper' },
   spider:           { model: 'spider',         tex: 'spider' },
-  cave_spider:      { model: 'spider',         tex: 'cave_spider' },
+  cave_spider:      { model: 'spider',         tex: 'cave_spider', escala: 0.7 },
   enderman:         { model: 'enderman',       tex: 'enderman' },
   slime:            { model: 'slime',          tex: 'slime' },
   magma_cube:       { model: 'magma_cube',     tex: 'magma_cube' },
+  sulfur_cube:      { model: 'sulfur_cube',    tex: 'sulfur_cube' },
   blaze:            { model: 'blaze',          tex: 'blaze' },
   ghast:            { model: 'ghast',          tex: 'ghast' },
   guardian:         { model: 'guardian',       tex: 'guardian' },
-  elder_guardian:   { model: 'guardian',       tex: 'elder_guardian' },
+  elder_guardian:   { model: 'guardian',       tex: 'elder_guardian', escala: 2.35 },
   silverfish:       { model: 'silverfish',     tex: 'silverfish' },
   endermite:        { model: 'endermite',      tex: 'endermite' },
   vex:              { model: 'vex',            tex: 'vex' },
@@ -414,7 +349,7 @@ export const MOB_TEX: Record<string, { model: string; tex: string; tex2?: string
 
   // ── Golems ──────────────────────────────────────────────────────────────────
   iron_golem:       { model: 'iron_golem', tex: 'iron_golem' },
-  snow_golem:       { model: 'snow_golem', tex: 'snow_golem' },
+  snow_golem:       { model: 'snow_golem', tex: 'snow_golem', tex2: 'calabaza' },
 
   // ── Granja ──────────────────────────────────────────────────────────────────
   cow:              { model: 'cow',       tex: 'cow' },
@@ -424,23 +359,23 @@ export const MOB_TEX: Record<string, { model: string; tex: string; tex2?: string
   chicken:          { model: 'chicken',   tex: 'chicken' },
   rabbit:           { model: 'rabbit',    tex: 'rabbit' },
   goat:             { model: 'goat',      tex: 'goat' },
-  horse:            { model: 'horse',     tex: 'horse' },
-  donkey:           { model: 'horse',     tex: 'donkey' },
-  mule:             { model: 'horse',     tex: 'mule' },
+  horse:            { model: 'horse',     tex: 'horse', escala: 1.1 },
+  donkey:           { model: 'donkey',    tex: 'donkey', escala: 0.87 },
+  mule:             { model: 'donkey',    tex: 'mule', escala: 0.92 },
   skeleton_horse:   { model: 'horse',     tex: 'skeleton_horse' },
   zombie_horse:     { model: 'horse',     tex: 'zombie_horse' },
   llama:            { model: 'llama',     tex: 'llama' },
-  trader_llama:     { model: 'llama',     tex: 'llama' },
+  trader_llama:     { model: 'trader_llama', tex: 'llama', tex2: 'trader_llama_manta' },
   camel:            { model: 'camel',     tex: 'camel' },
   sniffer:          { model: 'sniffer',   tex: 'sniffer' },
 
   // ── Fauna ───────────────────────────────────────────────────────────────────
   wolf:             { model: 'wolf',       tex: 'wolf' },
-  cat:              { model: 'cat',        tex: 'cat' },
+  cat:              { model: 'cat',        tex: 'cat', escala: 0.8 },
   ocelot:           { model: 'ocelot',     tex: 'ocelot' },
   fox:              { model: 'fox',        tex: 'fox' },
   panda:            { model: 'panda',      tex: 'panda' },
-  polar_bear:       { model: 'polar_bear', tex: 'polar_bear' },
+  polar_bear:       { model: 'polar_bear', tex: 'polar_bear', escala: 1.2 },
   armadillo:        { model: 'armadillo',  tex: 'armadillo' },
   strider:          { model: 'strider',    tex: 'strider' },
   turtle:           { model: 'turtle',     tex: 'turtle' },
@@ -460,27 +395,24 @@ export const MOB_TEX: Record<string, { model: string; tex: string; tex2?: string
   salmon:           { model: 'salmon',        tex: 'salmon' },
   pufferfish:       { model: 'pufferfish',    tex: 'pufferfish' },
   tropical_fish:    { model: 'tropical_fish', tex: 'tropical_fish' },
+
+  // ── Cojines ─────────────────────────────────────────────────────────────────
+  // No es un mob, pero es una entidad con modelo y textura como ellos. El color
+  // va en su NBT (solo lo usa el visor); este es el de fábrica.
+  cushion:          { model: 'cushion', tex: 'cushion_white' },
 }
 
-/** Mob (entidad libre): posición, qué modelo/texturas usa y giro en Y (grados). */
+/** Mob, barco, cristal del End…: posición, aspecto y giro en Y (grados). Lo que
+ *  significa cada campo está en mobs.ts, que es quien los lee del NBT. */
 export interface Mob {
   x: number; y: number; z: number
-  model: string
-  /** texturas del mob: la principal y, si la tiene, la capa extra (lana) */
-  texs: string[]
+  /** clave en public/mobs.json: id, variante y si es cría (`cow|cold|baby`) */
+  look: string
+  /** colores que pone el mob y no la textura: el collar, los del pez tropical */
+  tintes?: string[]
   yaw: number
-}
-
-/** Lee un mob de una entidad NBT; null si el id no es uno de los soportados. */
-export function readMobMeta(e: NbtCompound): { model: string; texs: string[]; yaw: number } | null {
-  const id = String((e.id ?? (e as Record<string, unknown>).Id ?? '')).replace('minecraft:', '')
-  const m = MOB_TEX[id]
-  if (!m) return null
-  const rot = e.Rotation as unknown
-  let yaw = 0
-  if (Array.isArray(rot) && rot.length >= 1) yaw = Number(rot[0])
-  else if (ArrayBuffer.isView(rot) && (rot as Float32Array).length >= 1) yaw = (rot as Float32Array)[0]
-  return { model: m.model, texs: m.tex2 ? [m.tex, m.tex2] : [m.tex], yaw: Number.isFinite(yaw) ? yaw : 0 }
+  /** factor de tamaño propio del mob; sin él, 1 */
+  escala?: number
 }
 
 /** Item frame (marco): celda que ocupa, cara a la que mira y el ítem dentro. */

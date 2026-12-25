@@ -66,7 +66,7 @@ export function blockTint(base: string, properties?: Record<string, string>): RG
 }
 
 const DYES = new Set(['white', 'orange', 'magenta', 'light_blue', 'yellow', 'lime', 'pink', 'gray', 'light_gray', 'cyan', 'purple', 'blue', 'brown', 'green', 'red', 'black'])
-const WOODS = new Set(['oak', 'spruce', 'birch', 'jungle', 'acacia', 'dark_oak', 'mangrove', 'cherry'])
+const WOODS = new Set(['oak', 'spruce', 'birch', 'jungle', 'acacia', 'dark_oak', 'mangrove', 'cherry', 'pale_oak', 'poplar'])
 
 interface Spec {
   top: string
@@ -121,7 +121,7 @@ const SPECIAL: Record<string, Spec> = {
   // La vasija decorada es un block entity sin cubo en el atlas → sin la textura
   // real, se aproxima con terracota (su material y color) en vez de color plano.
   decorated_pot: all('terracotta'),
-  jukebox: tbs('jukebox_top', 'jukebox_side', 'jukebox_side'),
+  jukebox: tbs('jukebox_top', 'jukebox_bottom', 'jukebox_side'),
   bookshelf: tbs('oak_planks', 'oak_planks', 'bookshelf'),
   crafting_table: tbs('crafting_table_top', 'oak_planks', 'crafting_table_side'),
   furnace: tbs('furnace_top', 'furnace_top', 'furnace_side'),
@@ -146,6 +146,9 @@ const SPECIAL: Record<string, Spec> = {
   ice: all('ice', { transparent: true }),
   packed_ice: all('packed_ice'),
   blue_ice: all('blue_ice'),
+  brittle_ice: all('brittle_ice_0', { transparent: true }),
+  icicle: all('icicle_tip'),
+  calcite_pillar: col('calcite_pillar_side', 'calcite_pillar_top'),
   water: all('water_still', { tintAll: WATER, transparent: true }),
   bubble_column: all('water_still', { tintAll: WATER, transparent: true }),
   lava: all('lava_still'),
@@ -169,6 +172,7 @@ function resolveSpec(base: string): Spec {
         const t = blockTint(`${w}_leaves`)
         return all(`${w}_leaves`, t ? { tintAll: t } : {})
       }
+      if (suf === 'sapling') return all(base)
       return all(`${w}_planks`) // planks, stairs, slab, fence, door, etc.
     }
   }
@@ -195,10 +199,14 @@ function resolveSpec(base: string): Spec {
       if (suf.includes('concrete_powder')) return all(`${c}_concrete_powder`)
       if (suf.includes('concrete')) return all(`${c}_concrete`)
       if (suf.includes('terracotta')) return all(`${c}_terracotta`)
-      if (suf === 'wool' || suf === 'carpet') return all(`${c}_wool`)
+      if (suf.startsWith('wool') || suf === 'carpet') return all(`${c}_wool`)
     }
   }
   if (base === 'terracotta') return all('terracotta')
+
+  // Losas, escaleras y muros: la textura de su material (…_brick_slab → …_bricks)
+  const forma = /^(.+)_(?:slab|stairs|wall)$/.exec(base)
+  if (forma) return resolveSpec(/(?:brick|tile)$/.test(forma[1]) ? `${forma[1]}s` : forma[1])
 
   // Por defecto: textura con el mismo nombre que el bloque (cube_all)
   return all(base)

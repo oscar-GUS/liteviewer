@@ -20,7 +20,9 @@ import { SliceRange, PACK_STEPS, LeavesMode, MeshOptions, LK_NOSHADE, movesInSho
 import { ChunkMesher, ChunkOut, MeshBuffers, MesherIn, MesherOut, CHUNK_XZ, CHUNK_Y, capLayers, meshBytes } from './chunkMesher'
 import { Atlas, AtlasData, strideOf } from './atlas'
 import { ModelDB, ModelsData } from './models'
-import { EntityAtlas, EntityManifest, makeEntityAtlas, buildMinecart, buildArmorStand, buildBoat, buildMob, MobModels } from './blockEntities'
+import { EntityAtlas, EntityManifest, makeEntityAtlas, buildMinecart, buildArmorStand, buildBlockEntity, shadeFor } from './blockEntities'
+import { buildMobLook, MobData } from './mobMesh'
+import { FINO, Fuente, SIGN_H, SIGN_W, necesitaFino, paintSign, signPlane, type FuenteMeta, type SignSide } from './signText'
 import { asset, skinUrl } from './assets'
 import { loadEntityManifest } from './resources'
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js'
@@ -133,6 +135,8 @@ const GHOST_OPACITY = 0.32
 // Suelo de césped: cuánto queda por debajo de la cara inferior de su capa (contra
 // el z-fighting con las caras de abajo).
 const FLOOR_EPS = 0.01
+// Near de la cámara libre pegada a los bloques o metida en ellos (el del juego).
+const NEAR_MIN = 0.05
 // Cielo de Minecraft (vista normal): cada cuánto se repinta con la build quieta para
 // que avancen las nubes (más despacio con mucha malla o en móvil), y cuánto van como
 // poco por encima del tope de la build (o 1,5 veces su lado mayor, ver syncSky). En
@@ -147,11 +151,9 @@ interface ChunkRec { box: number[]; h: number; meshes: (THREE.Mesh | null)[]; la
 // Sin él los cofres y shulkers salen con el modelo de relleno y había que mallar
 // otra vez en cuanto llegaba (dos builds completas en cada apertura).
 const ENTITY_WAIT_MS = 300
-const SIGN_FACING: Record<string, [number, number]> = { north: [0, -1], south: [0, 1], east: [1, 0], west: [-1, 0] }
-// Texto de los carteles: hueco de cada uno en la página (el canvas que tenía cada
-// cartel), margen arriba y abajo para que los mipmaps no mezclen textos vecinos, y
-// textos por página: 8 x 12 caben en 2048 x 1920.
-const SIGN_W = 256, SIGN_H = 144, SIGN_PAD = 8, SIGN_COLS = 8, SIGN_ROWS = 12
+// Texto de los carteles: textos por página. A 100 x 52 cada uno son 1000 x 1040, y
+// las finas (ver FINO en signText.ts) llevan menos para no pasar de 2048.
+const SIGN_COLS = 10, SIGN_ROWS = 20, SIGN_COLS_FINO = 5, SIGN_ROWS_FINO = 9
 
 const VIEW_DIR: Record<Exclude<ViewName, 'free'>, { dir: [number, number, number]; up: [number, number, number] }> = {
   iso: { dir: [Math.cos(ISO_EL) * Math.cos(Math.PI / 4), Math.sin(ISO_EL), Math.cos(ISO_EL) * Math.sin(Math.PI / 4)], up: [0, 1, 0] },
@@ -245,10 +247,12 @@ export class SchematicViewer {
   // trae mobs, que es la excepción. Juntarlo todo obligaba a bajar 240 KB de
   // vacas y guardianes en cada schematic aunque no hubiera ni uno.
   private mobTex: THREE.Texture | null = null
-  private mobAtlas: EntityAtlas | null = null
-  private mobModels: MobModels | null = null
+  private mobData: MobData | null = null
   private mobLoadP: Promise<void> | null = null
+  private fuente: Fuente | null = null
+  private fuenteP: Promise<void> | null = null
   private mobMat: THREE.MeshBasicMaterial | null = null
+  private mobTransMat: THREE.MeshBasicMaterial | null = null
 
   // Atlas de entidades (cofres, shulkers…) que carga async. La captura de la
   // miniatura debe esperar a que esté listo (textura + manifiesto), o los cofres
@@ -462,6 +466,13 @@ export class SchematicViewer {
   private flyTopGoal = 0     // la última calculada
   private flyTopT = 0        // y cuándo
   private near: Cercania | null = null
+  // Lo cerca que está lo más próximo, medido desde un punto (ver nearFree).
+  private nearD = 0
+  private nearDe = new THREE.Vector3()
+  private nearClave = ''
+  private nearHasta = 0
+  // Caja de cada mob, vagoneta y soporte dibujado: x0, y0, z0, x1, y1, z1 (en el mundo).
+  private entCajas: number[] = []
   private orbitK = 1         // cuánto gira este arrastre respecto a lo normal (ver nearOrbit)
   // Gestos sobre el lienzo (ver onPtrDown). Botón izquierdo o un dedo: en vista
   // libre orbita alrededor del bloque que había bajo el puntero al empezar ('orbit')
@@ -665,6 +676,8 @@ export class SchematicViewer {
     this.clearChunks()
     // Capa fantasma, resaltado y medida eran del modelo anterior.
     this.ghostY = null
+    this.entCajas = []
+    this.nearClave = ''
     this.disposeGhost()
     this.setHighlightPalette(null)
     this.setMeasure(null, null)
@@ -740,7 +753,7 @@ export class SchematicViewer {
           this.syncLitMaps()
           // Minecarts/armor stands usan un mesh propio con esta textura: si se
           // construyeron antes de que cargara, hay que rehacerlos ahora.
-          if (this.model?.minecarts?.length || this.model?.armorStands?.length || this.model?.boats?.length || this.model?.mobs?.length) this.buildMinecarts()
+          if (this.model?.minecarts?.length || this.model?.armorStands?.length || this.model?.mobs?.length) this.buildMinecarts()
           this.scheduleRender()
           this.markEntityReady('tex')
         },
@@ -790,7 +803,7 @@ export class SchematicViewer {
     // "pero si ya lo he subido".
     const noCache: RequestInit = { cache: 'no-cache' }
     const cargarTex = (v: string) => new Promise<void>((res) => {
-      new THREE.TextureLoader().load(asset('mob-atlas.png') + (v ? `?v=${v}` : ''), (t) => {
+      new THREE.TextureLoader().load(asset('mobs.webp') + (v ? `?v=${v}` : ''), (t) => {
         t.magFilter = THREE.NearestFilter
         t.minFilter = THREE.NearestFilter
         t.generateMipmaps = false
@@ -800,16 +813,32 @@ export class SchematicViewer {
       }, undefined, () => res())
     })
 
-    this.mobLoadP = Promise.all([
-      fetch(asset('mob-atlas.json'), noCache).then(r => r.json())
-        .then((m: EntityManifest & { v?: string }) => { this.mobAtlas = makeEntityAtlas(m); return cargarTex(m.v ?? '') }),
-      fetch(asset('mob-models.json'), noCache).then(r => r.json()).then((m: MobModels) => { this.mobModels = m }),
-    ])
+    this.mobLoadP = fetch(asset('mobs.json'), noCache).then(r => r.json())
+      .then((m: MobData) => { this.mobData = m; return cargarTex(m.v) })
       .catch(() => { /* sin mobs si no cargan */ })
       .then(() => {
         if (this.model?.mobs?.length) { this.buildMinecarts(); this.scheduleRender() }
       })
     return this.mobLoadP
+  }
+
+  // Fuente de los carteles, bajo demanda como los mobs: solo si la build trae texto.
+  private ensureFuente(): Promise<void> {
+    return this.fuenteP ??= (async () => {
+      try {
+        const meta = await fetch(asset('fuente.json'), { cache: 'no-cache' }).then((r) => r.json()) as FuenteMeta
+        const img = await this.loadImage(`${asset('fuente.png')}?v=${meta.v}`)
+        const cv = document.createElement('canvas')
+        cv.width = img.width; cv.height = img.height
+        const ctx = cv.getContext('2d', { willReadFrequently: true })!
+        ctx.drawImage(img, 0, 0)
+        const px = ctx.getImageData(0, 0, cv.width, cv.height).data
+        const alfa = new Uint8Array(cv.width * cv.height)
+        for (let i = 0; i < alfa.length; i++) alfa[i] = px[i * 4 + 3]
+        this.fuente = new Fuente(meta, alfa, cv.width)
+      } catch { return /* sin texto si no carga */ }
+      if (!this.disposed) this.buildSignText()
+    })()
   }
 
   private loadImage(src: string): Promise<HTMLImageElement> {
@@ -1643,12 +1672,16 @@ export class SchematicViewer {
   // cielo plena, y sin el sombreado por cara de vanilla si no lleva color de
   // vértice (los marcos; las vagonetas y los mobs sí lo llevan horneado).
   private toShowcase(b: THREE.MeshBasicMaterial): THREE.MeshBasicMaterial {
-    return this.sc!.material(b.transparent ? 'trans' : 'solid', {
+    const m = this.sc!.material(b.userData.brilla ? 'tinta' : b.transparent ? 'trans' : 'solid', {
       map: b.map, vertexColors: b.vertexColors, side: b.side, alphaTest: b.alphaTest,
       transparent: b.transparent, opacity: b.opacity, depthWrite: b.depthWrite,
       clippingPlanes: b.clippingPlanes,
       polygonOffset: b.polygonOffset, polygonOffsetFactor: b.polygonOffsetFactor, polygonOffsetUnits: b.polygonOffsetUnits,
-    }, undefined, b.vertexColors ? 0 : LK_NOSHADE)
+    }, this.uvPatch, b.vertexColors ? 0 : LK_NOSHADE)
+    // Clave propia: con la de material() compartiría programa con los de hlPatch.
+    const clave = m.customProgramCacheKey
+    m.customProgramCacheKey = () => clave() + '-uv'
+    return m
   }
 
   // Suelta los materiales de una malla de grupo (el de siempre y el de exhibición),
@@ -1954,29 +1987,7 @@ export class SchematicViewer {
     return null
   }
 
-  // ── Texto de carteles (planos con textura de canvas pegados a la cara) ──────────
-  // Texto de un cartel en su hueco (SIGN_W x SIGN_H) de la página, desde (x0, y0).
-  private drawSignText(ctx: CanvasRenderingContext2D, lines: string[], x0: number, y0: number): void {
-    const w = SIGN_W, h = SIGN_H
-    ctx.fillStyle = '#1a1a1a'
-    ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    const rowH = h / 4
-    for (let i = 0; i < Math.min(lines.length, 4); i++) {
-      const text = lines[i]
-      if (!text) continue
-      ctx.font = 'bold 30px sans-serif'
-      const tw = ctx.measureText(text).width
-      const maxW = w - 18
-      const scale = tw > maxW ? maxW / tw : 1
-      ctx.save()
-      ctx.translate(x0 + w / 2, y0 + rowH * (i + 0.5))
-      ctx.scale(scale, 1)
-      ctx.fillText(text, 0, 0)
-      ctx.restore()
-    }
-  }
-
+  // ── Texto de carteles (planos con textura pegados a la cara; se pinta en signText.ts) ──
   private disposeSignGroup(): void {
     if (!this.signGroup) return
     for (const c of this.signGroup.children) {
@@ -1993,6 +2004,8 @@ export class SchematicViewer {
     this.disposeSignGroup()
     const model = this.model
     if (!model || !model.signs || model.signs.size === 0) return
+    const fuente = this.fuente
+    if (!fuente) { void this.ensureFuente(); return }   // vuelve aquí en cuanto llega
     const W = model.width, L = model.length
     const cx = W / 2, cy = model.height / 2, cz = L / 2
     const group = new THREE.Group()
@@ -2001,96 +2014,73 @@ export class SchematicViewer {
     // por cartel (transparente y de doble cara). XL tiene 311 carteles, 627 draw
     // calls y 6,4 ms de CPU en cada frame solo en ellos. Ahora van juntos en
     // páginas de hasta SIGN_COLS x SIGN_ROWS textos, con una malla por página.
-    const planes: { lines: string[]; x: number; y: number; z: number; rot: number }[] = []
-    const addPlane = (lines: string[], wx: number, wy: number, wz: number, faceX: number, faceZ: number) => {
-      if (!lines.some((l) => l)) return
-      planes.push({ lines, x: wx, y: wy, z: wz, rot: Math.atan2(faceX, faceZ) })
-    }
-
+    // Lo que brilla va en páginas aparte: no lleva la luz de la escena.
+    type Plano = ReturnType<typeof signPlane> & { side: SignSide }
+    const planos: Plano[][] = [[], [], [], []]   // fino * 2 + brilla
     for (const [cell, sign] of model.signs) {
       const bs = model.palette[model.blocks.at(cell)]
       if (!bs) continue
       const x = cell % W
       const z = Math.floor(cell / W) % L
       const y = Math.floor(cell / (W * L))
-      const hanging = bs.name.includes('hanging')
-      const wall = bs.name.includes('wall') && !hanging
-      let dirX: number, dirZ: number, ly: number, along: number
-      if (hanging) {
-        // Cartel colgante: la tabla cuelga en la mitad BAJA del bloque (barra/cadenas
-        // arriba), y ocupa z 7–9 (grosor 2). El texto va sobre la tabla a ~5/16 de
-        // alto, y desplazado ~1.1 para quedar SOBRE la cara (no dentro, o no se ve).
-        if (bs.name.includes('wall')) {
-          const f = SIGN_FACING[bs.properties?.facing ?? 'south'] ?? [0, 1]
-          dirX = f[0]; dirZ = f[1]
-        } else {
-          const yaw = (parseInt(bs.properties?.rotation ?? '0', 10) || 0) * 22.5 * Math.PI / 180
-          dirX = -Math.sin(yaw); dirZ = Math.cos(yaw)
-        }
-        ly = 5; along = 1.1
-      } else if (wall) {
-        const f = SIGN_FACING[bs.properties?.facing ?? 'south'] ?? [0, 1]
-        dirX = f[0]; dirZ = f[1]; ly = 8.5; along = -5.7
-      } else {
-        // Cartel de pie: la tabla ocupa la mitad ALTA del bloque (el palo de
-        // soporte va debajo). El centro de la tabla está en ~12.5/16, no en el
-        // centro del bloque — si no, el texto cae sobre el palo.
-        const yaw = (parseInt(bs.properties?.rotation ?? '0', 10) || 0) * 22.5 * Math.PI / 180
-        dirX = -Math.sin(yaw); dirZ = Math.cos(yaw); ly = 13.5; along = 1.2
-      }
-      const toWorld = (lx: number, lz: number): [number, number, number] =>
-        [(x - cx) + lx / 16, (y - cy) + ly / 16, (z - cz) + lz / 16]
-      const [fx, fy, fz] = toWorld(8 + dirX * along, 8 + dirZ * along)
-      addPlane(sign.front, fx, fy, fz, dirX, dirZ)
-      if (!wall && sign.back.length) {
-        const [bx2, by2, bz2] = toWorld(8 - dirX * along, 8 - dirZ * along)
-        addPlane(sign.back, bx2, by2, bz2, -dirX, -dirZ)
+      for (const detras of [false, true]) {
+        const side = detras ? sign.sides.back : sign.sides.front
+        if (!side) continue
+        const p = signPlane(bs.name, bs.properties, detras)
+        planos[(necesitaFino(side, fuente) ? 2 : 0) + (side.glow ? 1 : 0)]
+          .push({ ...p, x: x - cx + p.x, y: y - cy + p.y, z: z - cz + p.z, side })
       }
     }
 
-    // Cada texto, un plano de 0,82 x 0,46 girado en Y hacia su cara (lo que antes
-    // hacían PlaneGeometry, position y rotation.y), con la UV de su hueco. La
-    // página va con flipY, como cualquier CanvasTexture: v = 1 arriba del canvas.
-    const hw = 0.41, hh = 0.23, stride = SIGN_H + 2 * SIGN_PAD, per = SIGN_COLS * SIGN_ROWS
-    for (let p0 = 0; p0 < planes.length; p0 += per) {
-      const batch = planes.slice(p0, p0 + per)
-      const cw = SIGN_COLS * SIGN_W, ch = Math.ceil(batch.length / SIGN_COLS) * stride
-      const cv = document.createElement('canvas')
-      cv.width = cw; cv.height = ch
-      const ctx = cv.getContext('2d')!
-      const pos = new Float32Array(batch.length * 12), uv = new Float32Array(batch.length * 8)
-      const idx = new Uint16Array(batch.length * 6)
-      batch.forEach((pl, i) => {
-        const tx = (i % SIGN_COLS) * SIGN_W, ty = Math.floor(i / SIGN_COLS) * stride + SIGN_PAD
-        this.drawSignText(ctx, pl.lines, tx, ty)
-        const c = Math.cos(pl.rot), s = Math.sin(pl.rot)
-        const u0 = tx / cw, u1 = (tx + SIGN_W) / cw, vt = 1 - ty / ch, vb = 1 - (ty + SIGN_H) / ch
-        // Esquinas en el orden de PlaneGeometry: arriba izq., arriba der., abajo izq., abajo der.
-        for (let k = 0; k < 4; k++) {
-          const lx = k & 1 ? hw : -hw, ly = k < 2 ? hh : -hh
-          pos[i * 12 + k * 3] = pl.x + lx * c
-          pos[i * 12 + k * 3 + 1] = pl.y + ly
-          pos[i * 12 + k * 3 + 2] = pl.z - lx * s
-          uv[i * 8 + k * 2] = k & 1 ? u1 : u0
-          uv[i * 8 + k * 2 + 1] = k < 2 ? vt : vb
-        }
-        const b = i * 4
-        idx.set([b, b + 2, b + 1, b + 2, b + 3, b + 1], i * 6)
-      })
-      const tex = new THREE.CanvasTexture(cv)
-      tex.anisotropy = 4
-      const geo = new THREE.BufferGeometry()
-      geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
-      geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2))
-      geo.setIndex(new THREE.BufferAttribute(idx, 1))
-      const mat = new THREE.MeshBasicMaterial({
-        map: tex, transparent: true, depthWrite: false, side: THREE.DoubleSide,
-        clippingPlanes: this.clipPlanes, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
-      })
-      const mesh = new THREE.Mesh(geo, mat)
-      mesh.renderOrder = 5
-      group.add(mesh)
-    }
+    planos.forEach((planes, tipo) => {
+      const k = tipo & 2 ? FINO : 1, brilla = (tipo & 1) === 1
+      const cols = tipo & 2 ? SIGN_COLS_FINO : SIGN_COLS, per = cols * (tipo & 2 ? SIGN_ROWS_FINO : SIGN_ROWS)
+      for (let p0 = 0; p0 < planes.length; p0 += per) {
+        const batch = planes.slice(p0, p0 + per)
+        const cw = Math.min(cols, batch.length) * SIGN_W * k, ch = Math.ceil(batch.length / cols) * SIGN_H * k
+        const px = new Uint8Array(cw * ch * 4)
+        const pos = new Float32Array(batch.length * 12), uv = new Float32Array(batch.length * 8)
+        const idx = new Uint16Array(batch.length * 6)
+        batch.forEach((pl, i) => {
+          const tx = (i % cols) * SIGN_W * k, ty = Math.floor(i / cols) * SIGN_H * k
+          paintSign(px, cw, tx, ty, k, pl.side, pl.m, fuente)
+          const c = Math.cos(pl.rot), s = Math.sin(pl.rot)
+          const hw = SIGN_W / 2 * pl.m.escala, hh = SIGN_H / 2 * pl.m.escala
+          const u0 = tx / cw, u1 = (tx + SIGN_W * k) / cw, vt = ty / ch, vb = (ty + SIGN_H * k) / ch
+          // Esquinas en el orden de PlaneGeometry: arriba izq., arriba der., abajo izq., abajo der.
+          for (let q = 0; q < 4; q++) {
+            const lx = q & 1 ? hw : -hw, ly = q < 2 ? hh : -hh
+            pos[i * 12 + q * 3] = pl.x + lx * c
+            pos[i * 12 + q * 3 + 1] = pl.y + ly
+            pos[i * 12 + q * 3 + 2] = pl.z - lx * s
+            uv[i * 8 + q * 2] = q & 1 ? u1 : u0
+            uv[i * 8 + q * 2 + 1] = q < 2 ? vt : vb
+          }
+          const b = i * 4
+          idx.set([b, b + 2, b + 1, b + 2, b + 3, b + 1], i * 6)
+        })
+        // Píxeles nítidos de cerca, como en el juego; de lejos, mipmaps para que no bailen.
+        const tex = new THREE.DataTexture(px, cw, ch)
+        tex.magFilter = THREE.NearestFilter
+        tex.minFilter = THREE.LinearMipmapLinearFilter
+        tex.generateMipmaps = true
+        tex.anisotropy = 4
+        tex.needsUpdate = true
+        const geo = new THREE.BufferGeometry()
+        geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
+        geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2))
+        geo.setIndex(new THREE.BufferAttribute(idx, 1))
+        const mat = new THREE.MeshBasicMaterial({
+          map: tex, transparent: true, depthWrite: false,
+          clippingPlanes: this.clipPlanes, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+        })
+        // `lv` puesto: lvGroup se lo salta y la tinta brillante no se apaga de noche.
+        if (brilla) { mat.userData.brilla = true; mat.userData.lv = true }
+        const mesh = new THREE.Mesh(geo, mat)
+        mesh.renderOrder = 5
+        group.add(mesh)
+      }
+    })
 
     this.scene.add(group)
     this.signGroup = group
@@ -2297,20 +2287,22 @@ vec3 lvLuz() {
       m.needsUpdate = true
     }
   }
+  // Con antialias, en una cara más pequeña que un píxel la UV se calculaba en el centro
+  // del píxel, fuera de la cara: caía en otra textura del atlas, a veces transparente, y
+  // de lejos se veía el suelo a través de los bloques. `centroid` la saca de dentro.
+  // En los mobs, además, dejaba una raya en el borde de las alas.
+  private uvPatch = (sh: THREE.WebGLProgramParametersWithUniforms): void => {
+    const uv = (c: string) => c.replace('varying vec2 vMapUv', 'centroid varying vec2 vMapUv')
+    sh.vertexShader = sh.vertexShader.replace('#include <uv_pars_vertex>', uv(THREE.ShaderChunk.uv_pars_vertex))
+    sh.fragmentShader = sh.fragmentShader.replace('#include <uv_pars_fragment>', uv(THREE.ShaderChunk.uv_pars_fragment))
+  }
   // El parche en sí: también va delante del de los materiales de exhibición.
   private hlPatch = (sh: THREE.WebGLProgramParametersWithUniforms): void => {
     const u = this.hiUniforms
     sh.uniforms.hiOn = u.hiOn
     sh.uniforms.hiMask = u.hiMask
-    // Con antialias, en una cara más pequeña que un píxel la UV se calculaba en el centro
-    // del píxel, fuera de la cara: caía en otra textura del atlas, a veces transparente, y
-    // de lejos se veía el suelo a través de los bloques. `centroid` la saca de dentro.
     // La miniatura se queda como estaba.
-    if (this.compact) {
-      const uv = (c: string) => c.replace('varying vec2 vMapUv', 'centroid varying vec2 vMapUv')
-      sh.vertexShader = sh.vertexShader.replace('#include <uv_pars_vertex>', uv(THREE.ShaderChunk.uv_pars_vertex))
-      sh.fragmentShader = sh.fragmentShader.replace('#include <uv_pars_fragment>', uv(THREE.ShaderChunk.uv_pars_fragment))
-    }
+    if (this.compact) this.uvPatch(sh)
     sh.vertexShader = sh.vertexShader
       .replace('#include <common>', `#include <common>
 attribute float palIdx;
@@ -2803,6 +2795,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     // Los assets de mobs se bajan aparte y al vuelo: hay que esperarlos o la
     // miniatura sale sin ellos.
     if (this.mobLoadP) await this.mobLoadP
+    if (this.fuenteP) await this.fuenteP
     // Lo que está en espera (primera malla aguardando el manifiesto, corte aún sin
     // asentar) se lanza ya: si no, aquí no habría nada "en curso" y la captura
     // saldría sin malla.
@@ -2983,6 +2976,7 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const texs = new Set([this.itemAtlasTex, this.customEntityTex, this.baseEntityTex, this.entityMat.map, this.mobTex])
     for (const t of texs) t?.dispose()
     this.mobMat?.dispose()
+    this.mobTransMat?.dispose()
     window.removeEventListener('keydown', this.onKeyDown)
     window.removeEventListener('keyup', this.onKeyUp)
     window.removeEventListener('blur', this.onWindowBlur)
@@ -4345,8 +4339,8 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       const m = c as THREE.Mesh
       m.geometry.dispose()
       // Los materiales de vaina y bloque interior se crean en cada build (y antes no
-      // se liberaban nunca). El de mobs es fijo (mobMat) y se suelta en dispose().
-      this.disposeMats(m, this.mobMat)
+      // se liberaban nunca). Los de mobs son fijos y se sueltan en dispose().
+      this.disposeMats(m, m.userData.mob ? (m.userData.basicMat ?? m.material) as THREE.Material : null)
     }
     this.scene.remove(this.minecartsGroup)
     this.minecartsGroup = null
@@ -4354,12 +4348,13 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
 
   private buildMinecarts(): void {
     this.disposeMinecarts()
+    this.entCajas = []
+    this.nearClave = ''   // se vuelve a medir lo más cercano
     const m = this.model
     const hayCarts  = !!m?.minecarts?.length
     const hayStands = !!m?.armorStands?.length
-    const hayBoats  = !!m?.boats?.length
     const hayMobs   = !!m?.mobs?.length
-    if (!m || (!hayCarts && !hayStands && !hayBoats && !hayMobs)) return
+    if (!m || (!hayCarts && !hayStands && !hayMobs)) return
     // Necesita el atlas de entidades; si aún no cargó, se reconstruye al
     // terminar loadEntityAtlas (que llama a rebuild()).
     if (!this.entityAtlas) return
@@ -4376,6 +4371,13 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     const tileRect = (idx: number): [number, number, number, number] =>
       this.atlas!.uv(idx) as unknown as [number, number, number, number]
 
+    // Caja de lo que se ha añadido a unas posiciones desde `n`, con margen para lo que le cuelga.
+    const caja = (n: number, P: number[], extra: number) => {
+      if (P.length <= n) return
+      const c = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity]
+      for (let i = n; i < P.length; i++) { const e = (i - n) % 3; c[e] = Math.min(c[e], P[i] - extra); c[e + 3] = Math.max(c[e + 3], P[i] + extra) }
+      this.entCajas.push(...c)
+    }
     // Helper: expande un quad (4 esquinas) a 2 triángulos en la geometría de entidad.
     const emitEntityQuad = (q: { pos: number[]; uv: number[]; r: number; g: number; b: number }, ox: number, oy: number, oz: number) => {
       const P = (k: number) => ePos.push(q.pos[k * 3] + ox, q.pos[k * 3 + 1] + oy, q.pos[k * 3 + 2] + oz)
@@ -4384,31 +4386,37 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       for (const k of [0, 1, 2, 0, 2, 3]) { P(k); U(k); C() }
     }
 
-    const emitMobQuad = (q: { pos: number[]; uv: number[]; r: number; g: number; b: number }, ox: number, oy: number, oz: number) => {
-      const P = (k: number) => mPos.push(q.pos[k * 3] + ox, q.pos[k * 3 + 1] + oy, q.pos[k * 3 + 2] + oz)
-      const U = (k: number) => mUv.push(q.uv[k * 2], q.uv[k * 2 + 1])
-      const C = () => mCol.push(q.r, q.g, q.b)
-      for (const k of [0, 1, 2, 0, 2, 3]) { P(k); U(k); C() }
-    }
-
     for (const mc of (m.minecarts ?? [])) {
       const cellX = Math.floor(mc.x), cellY = Math.floor(mc.y), cellZ = Math.floor(mc.z)
       if (cellX < sx[0] || cellX > sx[1] || cellY < sy[0] || cellY > sy[1] || cellZ < sz[0] || cellZ > sz[1]) continue
-      // Posición exacta: la geometría de la vaina está centrada en (0.5,·,0.5) de la
-      // celda; se desplaza para que su centro X/Z caiga en el Pos real y su suelo
-      // (px 3) en el Pos.y (fondo de la entidad).
-      const ox = (mc.x - cx) - 0.5, oy = (mc.y - cy) - 3 / 16, oz = (mc.z - cz) - 0.5
+      const ox = mc.x - cx, oy = mc.y - cy, oz = mc.z - cz
 
-      // Vaina: quads en espacio de celda [0,1] → mundo desplazando a la celda.
+      // Vaina: centrada en el Pos de la entidad.
+      const e0 = ePos.length
       for (const q of buildMinecart(mc.yaw, this.entityAtlas)) emitEntityQuad(q, ox, oy, oz)
+      caja(e0, ePos, 0.5)
 
       // Bloque interior (tolva/cofre/horno/TNT…) como cubo texturado dentro de la vaina.
       if (mc.content && this.atlas) {
         const fi = getFaceInfo(mc.content)
-        // Cubo de 10px (px 3..13 en X/Z, 5..13 en Y) centrado en la vaina.
-        const x0 = 3 / 16 + ox, x1 = 13 / 16 + ox
-        const y0 = 5 / 16 + oy, y1 = 13 / 16 + oy
-        const z0 = 3 / 16 + oz, z1 = 13 / 16 + oz
+        // El bloque va a tres cuartos (12 px), a la altura que le da vanilla según cuál sea,
+        // y gira con la vagoneta. La tolva asoma por debajo del suelo: se corta dentro de él.
+        // Mide un pelo menos que los 12 para no compartir plano con las paredes de la vaina.
+        const abajo = (6 + 0.75 * ((mc.content === 'chest' ? 8 : mc.content === 'hopper' ? 1 : 6) - 8)) / 16
+        const x0 = -5.98 / 16, x1 = 5.98 / 16, z0 = x0, z1 = x1, y0 = Math.max(2 / 16, abajo), y1 = abajo + 0.75
+        const giro = ((270 - mc.yaw) * Math.PI) / 180, gc = Math.cos(giro), gs = Math.sin(giro)
+        const gira = (q: number[]) => q.map((_, e) => e % 3 === 0 ? q[e] * gc + q[e + 2] * gs : e % 3 === 1 ? q[e] : q[e] * gc - q[e - 2] * gs)
+        // El cofre no es un cubo del atlas de bloques: es el modelo de entidad.
+        if (mc.content === 'chest') {
+          for (const q of buildBlockEntity({ name: 'minecraft:chest', properties: { facing: 'north' } }, this.entityAtlas) ?? []) {
+            const pos = gira(q.pos.map((c, e) => (e % 3 === 1 ? abajo + c * 0.75 : (c - 0.5) * 0.75)))
+            const a = [0, 1, 2].map(e => pos[3 + e] - pos[e]), b = [0, 1, 2].map(e => pos[9 + e] - pos[e])
+            const n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]], l = Math.hypot(n[0], n[1], n[2]) || 1
+            const luz = shadeFor(n[0] / l, n[1] / l, n[2] / l)
+            emitEntityQuad({ pos, uv: q.uv, r: luz, g: luz, b: luz }, ox, oy, oz)
+          }
+          continue
+        }
         // dirs en orden de getFaceInfo.tiles: [+X,-X,+Y,-Y,+Z,-Z]
         const faces: { tile: string; q: number[] }[] = [
           { tile: fi.tiles[0], q: [x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1] }, // east +X
@@ -4418,10 +4426,15 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
           { tile: fi.tiles[4], q: [x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1] }, // south +Z
           { tile: fi.tiles[5], q: [x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0] }, // north -Z
         ]
+        // El fondo del cuenco, a 10 px de los 16: la cara de arriba tiene el hueco.
+        if (mc.content === 'hopper') {
+          const f = abajo + (0.75 * 10) / 16
+          faces.push({ tile: 'hopper_inside', q: [x0, f, z1, x1, f, z1, x1, f, z0, x0, f, z0] })
+        }
         for (const fa of faces) {
           const idx = this.atlas?.tileIndex(fa.tile); if (idx === undefined) continue
           const [u0, v0, u1, v1] = tileRect(idx)
-          const p = fa.q
+          const p = gira(fa.q).map((c, e) => c + [ox, oy, oz][e % 3])
           bPos.push(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[0], p[1], p[2], p[6], p[7], p[8], p[9], p[10], p[11])
           bUv.push(u0, v1, u1, v1, u1, v0, u0, v1, u1, v0, u0, v0)
         }
@@ -4434,94 +4447,72 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       const cellX = Math.floor(as.x), cellY = Math.floor(as.y), cellZ = Math.floor(as.z)
       if (cellX < sx[0] || cellX > sx[1] || cellY < sy[0] || cellY > sy[1] || cellZ < sz[0] || cellZ > sz[1]) continue
       const ox = as.x - cx, oy = as.y - cy, oz = as.z - cz
+      const e0 = ePos.length
       for (const q of buildArmorStand(as, this.entityAtlas)) emitEntityQuad(q, ox, oy, oz)
+      caja(e0, ePos, 0)
     }
 
-    // Barcos (casco con textura de barco/barco-cofre). Centrado en (0,·,0) → se
-    // coloca en el Pos; BOAT_Y ajusta la línea de flotación sobre Pos.y.
-    const BOAT_Y = 0.375
-    for (const bt of (m.boats ?? [])) {
-      const cellX = Math.floor(bt.x), cellY = Math.floor(bt.y), cellZ = Math.floor(bt.z)
-      if (cellX < sx[0] || cellX > sx[1] || cellY < sy[0] || cellY > sy[1] || cellZ < sz[0] || cellZ > sz[1]) continue
-      const ox = bt.x - cx, oy = bt.y - cy + BOAT_Y, oz = bt.z - cz
-      for (const q of buildBoat(bt.variant, bt.chest, bt.yaw, this.entityAtlas)) emitEntityQuad(q, ox, oy, oz)
-
-      // Barco con cofre: un cofre (atlas de bloques) asentado en el casco.
-      if (bt.chest && this.atlas) {
-        const fi = getFaceInfo('chest')
-        const x0 = ox - 0.30, x1 = ox + 0.30, y0 = oy - 0.20, y1 = oy + 0.36, z0 = oz - 0.30, z1 = oz + 0.30
-        const faces: { tile: string; q: number[] }[] = [
-          { tile: fi.tiles[0], q: [x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1] }, // +X
-          { tile: fi.tiles[1], q: [x0, y0, z0, x0, y0, z1, x0, y1, z1, x0, y1, z0] }, // -X
-          { tile: fi.tiles[2], q: [x0, y1, z1, x1, y1, z1, x1, y1, z0, x0, y1, z0] }, // +Y
-          { tile: fi.tiles[3], q: [x0, y0, z0, x1, y0, z0, x1, y0, z1, x0, y0, z1] }, // -Y
-          { tile: fi.tiles[4], q: [x0, y0, z1, x1, y0, z1, x1, y1, z1, x0, y1, z1] }, // +Z
-          { tile: fi.tiles[5], q: [x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0] }, // -Z
-        ]
-        for (const fa of faces) {
-          const ti = this.atlas?.tileIndex(fa.tile); if (ti === undefined) continue
-          const [u0, v0, u1, v1] = tileRect(ti)
-          const p = fa.q
-          bPos.push(p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[0], p[1], p[2], p[6], p[7], p[8], p[9], p[10], p[11])
-          bUv.push(u0, v1, u1, v1, u1, v0, u0, v1, u1, v0, u0, v0)
+    // Setas del mooshroom y calabaza del gólem de nieve: vanilla les pone encima
+    // bloques de verdad, así que salen del atlas de BLOQUES y no del de mobs.
+    const cPos: number[] = [], cUv: number[] = [], cCol: number[] = []
+    const emitBloque = (bloque: string, M: THREE.Matrix4, ox: number, oy: number, oz: number) => {
+      const p = new THREE.Vector3()
+      const cara = (tile: string, q: number[], sombra: number) => {
+        const idx = this.atlas?.tileIndex(tile)
+        if (idx === undefined) return
+        const [u0, v0, u1, v1] = tileRect(idx)
+        const uv = [u0, v1, u1, v1, u1, v0, u0, v0]
+        for (const k of [0, 1, 2, 0, 2, 3]) {
+          p.set(q[k * 3], q[k * 3 + 1], q[k * 3 + 2]).applyMatrix4(M)
+          cPos.push(p.x + ox, p.y + oy, p.z + oz)
+          cUv.push(uv[k * 2], uv[k * 2 + 1])
+          cCol.push(sombra, sombra, sombra)
         }
       }
-    }
-
-    // Las setas del mooshroom NO son parte de su modelo: vanilla le dibuja
-    // encima bloques de seta de verdad, así que salen del atlas de BLOQUES y no
-    // del de mobs. Cada una es la cruz de dos planos del modelo `red_mushroom`.
-    const emitSeta = (tile: string, cx0: number, cy0: number, cz0: number, lado: number, giro: number) => {
-      const idx = this.atlas?.tileIndex(tile)
-      if (idx === undefined) return
-      const [u0, v0, u1, v1] = tileRect(idx)
-      const h = lado / 2
-      const cos = Math.cos(giro), sen = Math.sin(giro)
-      const gira = (dx: number, dz: number): [number, number] => [dx * cos - dz * sen, dx * sen + dz * cos]
-      for (const [ax, az] of [[1, 1], [1, -1]] as [number, number][]) {
-        const [ux, uz] = gira(h * ax, h * az)
-        const q = [
-          cx0 - ux, cy0,         cz0 - uz,
-          cx0 + ux, cy0,         cz0 + uz,
-          cx0 + ux, cy0 + lado,  cz0 + uz,
-          cx0 - ux, cy0 + lado,  cz0 - uz,
-        ]
-        bPos.push(q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[0], q[1], q[2], q[6], q[7], q[8], q[9], q[10], q[11])
-        bUv.push(u0, v1, u1, v1, u1, v0, u0, v1, u1, v0, u0, v0)
+      if (bloque !== 'carved_pumpkin') {
+        // La cruz de dos planos del modelo `block/cross`.
+        const a = 0.05, b = 0.95
+        cara(bloque, [a, 0, a, b, 0, b, b, 1, b, a, 1, a], 1)
+        cara(bloque, [a, 0, b, b, 0, a, b, 1, a, a, 1, b], 1)
+        return
+      }
+      const lados: [string, number[], number[]][] = [
+        ['pumpkin_side',   [1, 0, 0], [1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 1, 1]],
+        ['pumpkin_side',   [-1, 0, 0], [0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0]],
+        ['pumpkin_top',    [0, 1, 0], [0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 0]],
+        ['pumpkin_top',    [0, -1, 0], [0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1]],
+        ['pumpkin_side',   [0, 0, 1], [0, 0, 1, 1, 0, 1, 1, 1, 1, 0, 1, 1]],
+        ['carved_pumpkin', [0, 0, -1], [1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0]],
+      ]
+      const giro = new THREE.Matrix3().setFromMatrix4(M)
+      for (const [tile, n, q] of lados) {
+        p.set(n[0], n[1], n[2]).applyMatrix3(giro).normalize()
+        cara(tile, q, shadeFor(p.x, p.y, p.z))
       }
     }
 
-    // Mobs: pose de reposo, con los pies apoyados en Pos.y (no flotan como el barco).
-    // Van a su propia malla porque usan el atlas de mobs, no el de entidades.
-    if (this.mobAtlas && this.mobModels) {
+    // Mobs y barcos: pose de reposo, con los pies en Pos.y. Van a su propia malla
+    // porque usan el atlas de mobs, no el de entidades, y lo translúcido (el cubo de
+    // fuera del slime, el viento del breeze) a otra que se pinta después.
+    const tPos: number[] = [], tUv: number[] = [], tCol: number[] = []
+    if (this.mobData) {
       for (const mb of (m.mobs ?? [])) {
         const cellX = Math.floor(mb.x), cellY = Math.floor(mb.y), cellZ = Math.floor(mb.z)
         if (cellX < sx[0] || cellX > sx[1] || cellY < sy[0] || cellY > sy[1] || cellZ < sz[0] || cellZ > sz[1]) continue
         const ox = mb.x - cx, oy = mb.y - cy, oz = mb.z - cz
-        for (const q of buildMob(this.mobModels[mb.model], mb.texs, mb.yaw, this.mobAtlas)) emitMobQuad(q, ox, oy, oz)
-
-        // Dos setas en el lomo y una en la cabeza, como en vanilla. Van con la
-        // textura del bloque que le toque a la variante.
-        const seta = mb.texs[0] === 'mooshroom_brown' ? 'brown_mushroom'
-          : mb.texs[0] === 'mooshroom' ? 'red_mushroom' : null
-        if (seta) {
-          const rad = (-mb.yaw * Math.PI) / 180
-          const cos = Math.cos(rad), sen = Math.sin(rad)
-          // px del modelo → mundo, girando con el mob sobre su eje.
-          const punto = (px: number, py: number, pz: number): [number, number, number] => {
-            const dx = (px - 8) / 16, dz = (pz - 8) / 16
-            return [ox + dx * cos + dz * sen, oy + py / 16, oz - dx * sen + dz * cos]
-          }
-          const setas: [number, number, number, number][] = [
-            [5.5, 21.5, 3,  20],   // lomo, lado izquierdo
-            [10.5, 21.5, 7, -35],  // lomo, lado derecho
-            [8, 23.5, 18,  10],    // cabeza
-          ]
-          for (const [px, py, pz, g] of setas) {
-            const [wx, wy, wz] = punto(px, py, pz)
-            emitSeta(seta, wx, wy, wz, 0.55, rad + (g * Math.PI) / 180)
+        const { quads, bloques } = buildMobLook(this.mobData, mb)
+        const m0 = mPos.length, t0 = tPos.length
+        for (const q of quads) {
+          const [pos, uv, col] = q.trans ? [tPos, tUv, tCol] : [mPos, mUv, mCol]
+          for (const k of [0, 1, 2, 0, 2, 3]) {
+            pos.push(q.pos[k * 3] + ox, q.pos[k * 3 + 1] + oy, q.pos[k * 3 + 2] + oz)
+            uv.push(q.uv[k * 2], q.uv[k * 2 + 1])
+            col.push(q.r, q.g, q.b)
           }
         }
+        for (const b of bloques) emitBloque(b.bloque, b.m, ox, oy, oz)
+        caja(m0, mPos, bloques.length ? 1 : 0)
+        caja(t0, tPos, 0)
       }
     }
 
@@ -4540,18 +4531,80 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
       g.setAttribute('uv', new THREE.Float32BufferAttribute(bUv, 2))
       group.add(new THREE.Mesh(g, new THREE.MeshBasicMaterial({ map: this.atlas.texture, side: THREE.DoubleSide, alphaTest: 0.5, clippingPlanes: cp })))
     }
-    if (mPos.length && this.mobTex) {
+    const mallaColor = (pos: number[], uv: number[], col: number[], mat: THREE.Material) => {
       const g = new THREE.BufferGeometry()
-      g.setAttribute('position', new THREE.Float32BufferAttribute(mPos, 3))
-      g.setAttribute('uv', new THREE.Float32BufferAttribute(mUv, 2))
-      g.setAttribute('color', new THREE.Float32BufferAttribute(mCol, 3))
-      this.mobMat ??= new THREE.MeshBasicMaterial({ map: this.mobTex, vertexColors: true, side: THREE.DoubleSide, alphaTest: 0.5, clippingPlanes: cp })
-      group.add(new THREE.Mesh(g, this.mobMat))
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+      g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3))
+      const malla = new THREE.Mesh(g, mat)
+      group.add(malla)
+      return malla
+    }
+    if (cPos.length && this.atlas) {
+      mallaColor(cPos, cUv, cCol, new THREE.MeshBasicMaterial({ map: this.atlas.texture, vertexColors: true, side: THREE.DoubleSide, alphaTest: 0.5, clippingPlanes: cp }))
+    }
+    // alphaTest 0.1 como en el juego: hay capas (el camisón del frostbite, las alas
+    // del vex) con píxeles a media opacidad que con 0.5 desaparecían.
+    const matMob = (extra: THREE.MeshBasicMaterialParameters) => {
+      const mat = new THREE.MeshBasicMaterial({ map: this.mobTex, vertexColors: true, side: THREE.DoubleSide, alphaTest: 0.1, clippingPlanes: cp, ...extra })
+      mat.onBeforeCompile = this.uvPatch
+      mat.customProgramCacheKey = () => 'mob'
+      return mat
+    }
+    if (mPos.length && this.mobTex) {
+      this.mobMat ??= matMob({})
+      mallaColor(mPos, mUv, mCol, this.mobMat).userData.mob = true
+    }
+    if (tPos.length && this.mobTex) {
+      // polygonOffset: la tapa de abajo del slime casi toca el suelo y salía rayada.
+      this.mobTransMat ??= matMob({ transparent: true, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 4 })
+      mallaColor(tPos, tUv, tCol, this.mobTransMat).userData.mob = true
     }
     this.minecartsGroup = group
     this.scene.add(group)
     this.lvGroup(group)
     if (this.showcase) { this.litGroup(group, true); this.requestShadowUpdate() }
+  }
+
+  // Near más grande que no corta nada de lo que se ve desde donde está la cámara libre.
+  // Medir lo más cercano recorre la build, así que se guarda: al alejarse `x` bloques del
+  // punto medido, lo que haya está como mucho `x` más cerca. Se vuelve a medir cuando ese
+  // margen se queda corto, y en una build gigante sin gastar en ello más de un décimo del
+  // tiempo.
+  private nearFree(): number {
+    const cam = this.perspCam, m = this.model!, s = this.slice, y = this.dispY
+    // En Y, todo lo que puede estar en pantalla: el corte, el que aún se enseña y la capa fantasma.
+    const g = this.ghostY ?? y[0]
+    const y0 = Math.min(s.y[0], y[0], g), y1 = Math.max(s.y[1], y[1], g)
+    const clave = `${s.x}|${y0},${y1}|${s.z}`
+    let libre = clave === this.nearClave ? this.nearD - cam.position.distanceTo(this.nearDe) : -1
+    if (libre < this.nearD * 0.85 || libre < 0) {
+      const t = performance.now()
+      if (clave !== this.nearClave || t >= this.nearHasta) {
+        if (this.near?.model !== m) this.near = new Cercania(m)
+        const p = cam.position
+        let d = this.near.distancia(p.x + m.width / 2, p.y + m.height / 2, p.z + m.length / 2, { x: s.x, y: [y0, y1], z: s.z })
+        const c = this.entCajas
+        for (let i = 0; i < c.length; i += 6) {
+          const dx = Math.max(c[i] - p.x, p.x - c[i + 3], 0), dy = Math.max(c[i + 1] - p.y, p.y - c[i + 4], 0), dz = Math.max(c[i + 2] - p.z, p.z - c[i + 5], 0)
+          d = Math.min(d, Math.hypot(dx, dy, dz))
+        }
+        for (const f of m.itemFrames ?? []) {
+          const dx = Math.abs(f.x + 0.5 - m.width / 2 - p.x), dy = Math.abs(f.y + 0.5 - m.height / 2 - p.y), dz = Math.abs(f.z + 0.5 - m.length / 2 - p.z)
+          d = Math.min(d, Math.hypot(Math.max(dx - 0.5, 0), Math.max(dy - 0.5, 0), Math.max(dz - 0.5, 0)))
+        }
+        this.nearD = libre = Math.min(d, 1e5)
+        this.nearDe.copy(p)
+        this.nearClave = clave
+        const fin = performance.now()
+        this.nearHasta = fin + (fin - t) * 10
+      } else this.scheduleRender()   // al parar la cámara, que quede medido
+    }
+    // Un modelo puede salirse de su celda hasta un bloque.
+    const hueco = libre > 1.5 ? libre - 1 : Math.max(0, libre) / 3
+    // Lo que está a esa distancia en la esquina de la pantalla queda a menos profundidad.
+    const tan = Math.tan(THREE.MathUtils.degToRad(cam.fov) / 2)
+    return hueco / Math.hypot(1, tan, tan * cam.aspect)
   }
 
   // Material activo para cada capa: el de exhibición o el de siempre.
@@ -4578,7 +4631,13 @@ if (flBajo) gl_FragColor.rgb = diffuseColor.rgb;`)
     // (antes usaba la distancia al target → el near se adelantaba y cortaba).
     const dir = this.tmpV.subVectors(this.controls.target, cam.position).normalize()
     const depth = -cam.position.dot(dir)
-    cam.near = Math.max(0.005, depth - r * 1.4)
+    // Dentro de esa esfera, el near sale de lo más cercano que haya. Con un near fijo muy
+    // pequeño, la profundidad (24 bits) no distinguía a cien bloques capas separadas por
+    // menos de una décima de bloque, y de lejos parpadeaban al moverse.
+    const persp = cam === this.perspCam
+    cam.near = Math.max(persp ? NEAR_MIN : 0.005, depth - r * 1.4)
+    // Con la build entera a la vista ya es grande: no hace falta medir.
+    if (persp && this.model && cam.near < r * 0.1) cam.near = Math.max(cam.near, this.nearFree())
     cam.far = Math.max(cam.near + 0.1, depth + r * 1.4)
     cam.updateProjectionMatrix()
   }

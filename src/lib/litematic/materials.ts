@@ -127,7 +127,7 @@ function faces(p: Record<string, string> | undefined, keys: string[]): number {
 
 // ── Tamaño de stack ─────────────────────────────────────────────────────────
 
-const STACK_16 = new Set(['bucket', 'snowball', 'egg', 'blue_egg', 'brown_egg', 'ender_pearl', 'honey_bottle', 'armor_stand', 'written_book'])
+const STACK_16 = new Set(['bucket', 'snowball', 'egg', 'blue_egg', 'brown_egg', 'ender_pearl', 'honey_bottle', 'armor_stand', 'written_book', 'ice_ball', 'straw_bed'])
 const STACK_1 = new Set([
   'cake', 'minecart', 'saddle', 'potion', 'splash_potion', 'lingering_potion', 'enchanted_book', 'writable_book',
   'totem_of_undying', 'elytra', 'trident', 'shield', 'bow', 'crossbow', 'fishing_rod', 'flint_and_steel', 'shears',
@@ -138,7 +138,7 @@ const STACK_1_END = /(_bed|shulker_box|_bucket|_boat|_raft|_minecart|_sword|_pic
 
 /** Lo que cabe en un stack de este ítem: 64, 16 o 1. */
 export function stackSize(key: string): number {
-  if (STACK_16.has(key) || key.endsWith('_sign') || key.endsWith('_banner')) return 16
+  if (STACK_16.has(key) || key.endsWith('_sign') || key.endsWith('_banner') || key.endsWith('_cushion')) return 16
   if (STACK_1.has(key) || key.startsWith('music_disc_') || (key !== 'bucket' && STACK_1_END.test(key))) return 1
   return 64
 }

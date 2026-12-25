@@ -185,7 +185,7 @@ function redstoneColor(power: number): readonly [number, number, number] {
 // Translúcidos de verdad (mezcla con lo de detrás). El cristal normal y su panel
 // NO: en vanilla son de recorte (el marco opaco y el resto hueco), así que van a
 // la pasada sólida con alphaTest, escriben profundidad y no hace falta ordenarlos.
-const TRANSLUCENT = new Set(['water', 'ice', 'frosted_ice', 'slime_block', 'honey_block', 'nether_portal', 'bubble_column'])
+const TRANSLUCENT = new Set(['water', 'ice', 'frosted_ice', 'brittle_ice', 'slime_block', 'honey_block', 'nether_portal', 'bubble_column'])
 function isTranslucent(name: string): boolean {
   const b = baseName(name)
   return b.includes('stained_glass') || b === 'tinted_glass' || TRANSLUCENT.has(b)
@@ -207,7 +207,7 @@ function isNonOccluding(base: string): boolean {
 // dibuja también las caras entre hojas.
 function selfCulls(base: string): boolean {
   return base === 'glass' || base === 'glass_pane' || base.includes('stained_glass') || base === 'tinted_glass' ||
-    base === 'iron_bars' || base === 'ice' || base === 'frosted_ice' || base === 'slime_block' ||
+    base === 'iron_bars' || base === 'ice' || base === 'frosted_ice' || base === 'brittle_ice' || base === 'slime_block' ||
     base === 'honey_block' || base.endsWith('copper_grate')
 }
 
@@ -243,7 +243,7 @@ const SWAY_PLANT = new Set([
   'short_grass', 'grass', 'tall_grass', 'fern', 'large_fern', 'dandelion', 'poppy', 'blue_orchid', 'allium',
   'azure_bluet', 'red_tulip', 'orange_tulip', 'white_tulip', 'pink_tulip', 'oxeye_daisy', 'cornflower',
   'lily_of_the_valley', 'wither_rose', 'torchflower', 'sunflower', 'lilac', 'rose_bush', 'peony', 'pitcher_plant',
-  'wheat', 'carrots', 'potatoes', 'beetroots', 'sweet_berry_bush', 'dead_bush', 'bush', 'firefly_bush',
+  'wheat', 'carrots', 'potatoes', 'beetroots', 'sweet_berry_bush', 'dead_bush', 'bush', 'firefly_bush', 'red_shrub',
   'short_dry_grass', 'tall_dry_grass', 'seagrass', 'tall_seagrass', 'nether_sprouts', 'warped_roots',
   'crimson_roots', 'open_eyeblossom', 'closed_eyeblossom',
 ])
@@ -287,7 +287,7 @@ const LIGHT: Record<string, number> = {
   crying_obsidian: 10, glow_lichen: 7, ender_chest: 7, redstone_ore: 9, deepslate_redstone_ore: 9,
   sea_pickle: 6, sculk_catalyst: 6, magma_block: 3, smoker: 13, blast_furnace: 13, furnace: 13,
   brewing_stand: 1, brown_mushroom: 1, amethyst_cluster: 5, large_amethyst_bud: 4,
-  medium_amethyst_bud: 2, small_amethyst_bud: 1, glow_item_frame: 0,
+  medium_amethyst_bud: 2, small_amethyst_bud: 1, ice_crystal: 4, glow_item_frame: 0,
   redstone_block: 4, // no emite luz en vanilla; brillo rojo tenue a propósito
   end_portal: 15, end_gateway: 15,
 }
@@ -502,7 +502,16 @@ function fluidHeightPx(lvl: number): number {
 // Matriz de rotación de un elemento (espacio 0-16)
 function elementMatrix(el: BakedElement): THREE.Matrix4 {
   if (!el.rotation) return new THREE.Matrix4()
-  const { origin, axis, angle, rescale } = el.rotation
+  const { origin, axis, angle = 0, rescale } = el.rotation
+  // Giro en varios ejes a la vez (algunas cadenas de los carteles colgantes, 26.2):
+  // primero x, luego y, luego z.
+  if (!axis) {
+    const { x = 0, y = 0, z = 0 } = el.rotation
+    const r = Math.PI / 180
+    return new THREE.Matrix4().makeTranslation(origin[0], origin[1], origin[2])
+      .multiply(new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(x * r, y * r, z * r, 'ZYX')))
+      .multiply(new THREE.Matrix4().makeTranslation(-origin[0], -origin[1], -origin[2]))
+  }
   const rad = (angle * Math.PI) / 180
   const m = new THREE.Matrix4().makeTranslation(origin[0], origin[1], origin[2])
   if (rescale && angle !== 0) {

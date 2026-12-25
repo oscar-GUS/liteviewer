@@ -15,7 +15,8 @@ export interface BakedFace {
 export interface BakedElement {
   from: [number, number, number]
   to: [number, number, number]
-  rotation: { origin: [number, number, number]; axis: 'x' | 'y' | 'z'; angle: number; rescale?: boolean } | null
+  /** Con `axis` y `angle`, o en varios ejes a la vez con x, y, z (grados). */
+  rotation: { origin: [number, number, number]; axis?: 'x' | 'y' | 'z'; angle?: number; rescale?: boolean; x?: number; y?: number; z?: number } | null
   shade: boolean
   faces: Record<string, BakedFace>
 }

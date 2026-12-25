@@ -15,7 +15,8 @@ import { NbtCompound, NbtValue } from './nbt'
 import { NbtStream } from './nbtStream'
 import { BlockGrid, GridBuilder } from './blockGrid'
 import { normalizeLegacyBlockState } from './legacyBlocks'
-import { BlockState, SchematicModel, ContainerInfo, SignText, ItemFrame, Minecart, ArmorStand, cellIndex, isAir, readContainerItems, readSignText, readItemFrameMeta, readMinecartMeta, readArmorStandMeta, readMovingPiston, readSkullTexture, expandSkullPalette, Boat, readBoatMeta, Mob, readMobMeta } from './types'
+import { BlockState, SchematicModel, ContainerInfo, SignText, ItemFrame, Minecart, ArmorStand, cellIndex, isAir, readContainerItems, readSignText, readItemFrameMeta, readMinecartMeta, readArmorStandMeta, readMovingPiston, readSkullTexture, expandSkullPalette, Mob } from './types'
+import { readMobMeta } from './mobs'
 
 // Lo que interesa de cada tile entity y de cada entidad, según se leen (el resto se
 // tira: Space Valkyria trae 42.264 y 7.291). Con las coordenadas de la región: las del
@@ -27,7 +28,7 @@ interface TileInfo {
 interface EntityInfo {
   px: number; py: number; pz: number
   frame: ReturnType<typeof readItemFrameMeta>; cart: ReturnType<typeof readMinecartMeta>
-  stand: ReturnType<typeof readArmorStandMeta>; boat: ReturnType<typeof readBoatMeta>; mob: ReturnType<typeof readMobMeta>
+  stand: ReturnType<typeof readArmorStandMeta>; mob: ReturnType<typeof readMobMeta>
 }
 
 interface RegionData {
@@ -139,7 +140,6 @@ export class LitematicReader {
     const itemFrames: ItemFrame[] = []
     const minecarts: Minecart[] = []
     const armorStands: ArmorStand[] = []
-    const boats: Boat[] = []
     const mobs: Mob[] = []
     const movedBlocks = new Map<number, BlockState>()   // celdas moving_piston → bloque real que mueve
     const skullTex = new Map<number, string>()          // celdas de cabeza de jugador → hash de su skin
@@ -195,7 +195,6 @@ export class LitematicReader {
         if (e.frame) itemFrames.push({ x: gx, y: gy, z: gz, ...e.frame })
         else if (e.cart) minecarts.push({ x: fx, y: fy, z: fz, ...e.cart })
         else if (e.stand) armorStands.push({ x: fx, y: fy, z: fz, ...e.stand })
-        else if (e.boat) boats.push({ x: fx, y: fy, z: fz, ...e.boat })
         else if (e.mob) mobs.push({ x: fx, y: fy, z: fz, ...e.mob })
       }
     }
@@ -223,7 +222,7 @@ export class LitematicReader {
     // Recuento de bloques no-aire sobre el resultado final (robusto ante solapes)
     const totalBlocks = blocks.cells - blocks.counts(palette.length)[0]
 
-    return { name: this.name, author: this.author, width, height, length, palette, blocks, totalBlocks, source: 'litematic', containers, signs, itemFrames, minecarts, armorStands, boats, mobs, skins }
+    return { name: this.name, author: this.author, width, height, length, palette, blocks, totalBlocks, source: 'litematic', containers, signs, itemFrames, minecarts, armorStands, mobs, skins }
   }
 }
 
@@ -245,16 +244,15 @@ function entityInfo(raw: NbtValue): EntityInfo | null {
   const frame = readItemFrameMeta(e)
   const cart   = frame ? null : readMinecartMeta(e)
   const stand  = frame || cart ? null : readArmorStandMeta(e)
-  const boat   = frame || cart || stand ? null : readBoatMeta(e)
-  const mob    = frame || cart || stand || boat ? null : readMobMeta(e)
-  if (!frame && !cart && !stand && !boat && !mob) return null
+  const mob    = frame || cart || stand ? null : readMobMeta(e)
+  if (!frame && !cart && !stand && !mob) return null
   const p = e.Pos as unknown
   let px: number, py: number, pz: number
   if (Array.isArray(p) && p.length >= 3) { px = Number(p[0]); py = Number(p[1]); pz = Number(p[2]) }
   else if (ArrayBuffer.isView(p) && (p as Float64Array).length >= 3) { const a = p as Float64Array; px = a[0]; py = a[1]; pz = a[2] }
   else if (e.TileX !== undefined) { px = Number(e.TileX); py = Number(e.TileY); pz = Number(e.TileZ) }
   else return null
-  return { px, py, pz, frame, cart, stand, boat, mob }
+  return { px, py, pz, frame, cart, stand, mob }
 }
 
 // Junta varias regiones en un volumen: donde se solapan manda la última, y su aire no
